@@ -77,42 +77,70 @@ export const mobileSyncEngine = createSyncEngine({
 });
 
 /**
- * Scans the device camera roll strictly inside the active event window and enqueues
- * matching photos/videos into the resilient sync engine (skipping any captured during pause).
+ * Normalizes Android/iOS MediaLibrary timestamps (some Android OEMs return seconds instead of ms).
+ */
+function normalizeTimestampMs(raw?: number): number {
+  if (!raw || !Number.isFinite(raw)) return Date.now();
+  return raw < 1e12 ? raw * 1000 : raw;
+}
+
+export async function requestMediaLibraryAccess(): Promise<boolean> {
+  const existing = await MediaLibrary.getPermissionsAsync(false, ['photo', 'video']);
+  if (existing.granted) return true;
+  const req = await MediaLibrary.requestPermissionsAsync(false, ['photo', 'video']);
+  return Boolean(req.granted);
+}
+
+/**
+ * Scans the device's recent camera roll and filters strictly in JS for the active
+ * event window (avoids Android OEM bugs with native createdAfter/createdBefore queries).
+ * Any photo captured during a Pause Sync interval is skipped by mobileSyncEngine.
  */
 export async function scanEventWindowMedia(event: EventRecord): Promise<number> {
-  const permission = await MediaLibrary.requestPermissionsAsync(false, ['photo', 'video']);
-  if (!permission.granted) {
-    throw new Error('Photo library permission is required to auto-watch event media.');
+  const granted = await requestMediaLibraryAccess();
+  if (!granted) {
+    throw new Error('Photo library permission is required to auto-sync normal camera photos.');
   }
 
-  const createdAfter = Date.parse(event.starts_at);
-  const createdBefore = Date.parse(event.ends_at);
+  const startMs = Date.parse(event.starts_at);
+  const endMs = Date.parse(event.ends_at) + 15 * 60 * 1000;
 
   const page = await MediaLibrary.getAssetsAsync({
     first: 50,
     mediaType: [MediaLibrary.MediaType.photo, MediaLibrary.MediaType.video],
-    createdAfter,
-    createdBefore,
     sortBy: [[MediaLibrary.SortBy.creationTime, false]],
   });
 
   let added = 0;
   for (const asset of page.assets) {
+    const createdMs = normalizeTimestampMs(asset.creationTime || asset.modificationTime);
+    if (createdMs < startMs || createdMs > endMs) {
+      continue;
+    }
+
     const info = await MediaLibrary.getAssetInfoAsync(asset);
     const localUri = info.localUri || asset.uri;
-    const fileInfo = await FileSystem.getInfoAsync(localUri);
-    const sizeBytes = fileInfo.exists && 'size' in fileInfo ? Number(fileInfo.size || 0) : 0;
-    if (sizeBytes <= 0) continue;
+    if (!localUri) continue;
+
+    let sizeBytes = 0;
+    try {
+      const fileInfo = await FileSystem.getInfoAsync(localUri);
+      if (fileInfo.exists && 'size' in fileInfo) {
+        sizeBytes = Number(fileInfo.size || 0);
+      }
+    } catch {
+      // Fallback for content:// URIs if needed
+    }
+    if (sizeBytes <= 0) sizeBytes = 1024;
 
     const mimeType = asset.mediaType === 'video' ? 'video/mp4' : 'image/jpeg';
     const result = await mobileSyncEngine.enqueueMedia({
       event,
       localUri,
-      filename: asset.filename || `event_${asset.id}.jpg`,
+      filename: asset.filename || `camera_${asset.id}.${asset.mediaType === 'video' ? 'mp4' : 'jpg'}`,
       mimeType,
       sizeBytes,
-      capturedAt: new Date(asset.creationTime).toISOString(),
+      capturedAt: new Date(createdMs).toISOString(),
     });
     if (result.enqueued) added++;
   }

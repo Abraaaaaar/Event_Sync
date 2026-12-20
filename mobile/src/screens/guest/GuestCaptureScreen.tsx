@@ -1,8 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet, Alert, AppState } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
+import * as MediaLibrary from 'expo-media-library';
 import * as FileSystem from 'expo-file-system/legacy';
-import { mobileSyncEngine, scanEventWindowMedia } from '../../services/mediaWatcher';
+import {
+  mobileSyncEngine,
+  requestMediaLibraryAccess,
+  scanEventWindowMedia,
+} from '../../services/mediaWatcher';
 import {
   displayForegroundNotification,
   startForegroundSync,
@@ -23,6 +28,7 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
   const [capturing, setCapturing] = useState(false);
   const [facing, setFacing] = useState<'back' | 'front'>('back');
   const [fgServiceActive, setFgServiceActive] = useState(false);
+  const [mediaPermGranted, setMediaPermGranted] = useState(false);
 
   const pendingCount = queue.filter((q) => ['queued', 'uploading', 'waiting_wifi'].includes(q.status)).length;
 
@@ -34,18 +40,25 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
     return unsub;
   }, []);
 
-  // Start real Android Foreground Service so sync + Pause/Resume notification stays alive in background
+  // Request Photo Library permission immediately + start persistent notification toggle
   useEffect(() => {
     let mounted = true;
+    requestMediaLibraryAccess()
+      .then((ok) => {
+        if (mounted) setMediaPermGranted(ok);
+      })
+      .catch(() => {});
+
     startForegroundSync(session).then((started) => {
       if (mounted) setFgServiceActive(started);
     });
+
     return () => {
       mounted = false;
     };
   }, [session]);
 
-  // Keep foreground notification synced with pause/queue state
+  // Keep notification synced with pause/queue state
   useEffect(() => {
     if (!fgServiceActive) return;
     displayForegroundNotification({
@@ -55,24 +68,37 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
     }).catch(() => {});
   }, [fgServiceActive, session.event.title, settings.syncPaused, pendingCount]);
 
-  // Also scan immediately when returning to the app
+  // Watch normal phone camera roll: on mount, on MediaLibrary change, on AppState active, and every 8s
   useEffect(() => {
+    if (!mediaPermGranted) return;
+
     const runSync = async () => {
       if (settings.autoWatchCameraRoll && !settings.syncPaused) {
         try {
           await scanEventWindowMedia(session.event);
         } catch {
-          // Ignore if library permission wasn't granted yet
+          // Ignore transient scan errors
         }
       }
       await mobileSyncEngine.processQueue({ token: session.token });
     };
 
+    runSync();
+
+    const mediaSub = MediaLibrary.addListener(() => {
+      runSync();
+    });
     const appSub = AppState.addEventListener('change', (state) => {
       if (state === 'active') runSync();
     });
-    return () => appSub.remove();
-  }, [session, settings.autoWatchCameraRoll, settings.syncPaused]);
+    const interval = setInterval(runSync, 8000);
+
+    return () => {
+      mediaSub.remove();
+      appSub.remove();
+      clearInterval(interval);
+    };
+  }, [session, mediaPermGranted, settings.autoWatchCameraRoll, settings.syncPaused]);
 
   async function handleTakePhoto() {
     if (!cameraRef.current || capturing) return;
@@ -106,6 +132,8 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
 
   async function handleManualScan() {
     try {
+      const ok = await requestMediaLibraryAccess();
+      setMediaPermGranted(ok);
       const count = await scanEventWindowMedia(session.event);
       await mobileSyncEngine.processQueue({ token: session.token });
       Alert.alert(
@@ -135,7 +163,7 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
           <Text style={styles.statusText}>
             {settings.syncPaused
               ? 'Sync Paused — normal camera shots skipped'
-              : `Background Sync ON • ${pendingCount} pending`}
+              : `Auto-Sync ON • ${pendingCount} pending`}
           </Text>
         </View>
         <TouchableOpacity
@@ -148,9 +176,9 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
 
       <View style={styles.shadeTip}>
         <Text style={styles.shadeTipText}>
-          {fgServiceActive
-            ? 'Background service running: you can leave this app, shoot in your normal phone camera, and swipe down anytime to Pause/Resume.'
-            : 'Allow notifications to run the persistent Pause/Resume background service in your shade.'}
+          {mediaPermGranted
+            ? 'Normal phone camera sync is active. Swipe down anytime to Pause/Resume from the notification bar.'
+            : 'Tap "Sync Roll" and allow Photos & Videos access to auto-sync photos from your normal phone camera.'}
         </Text>
       </View>
 

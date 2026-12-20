@@ -1,20 +1,23 @@
 import * as Notifications from 'expo-notifications';
+import * as TaskManager from 'expo-task-manager';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Platform } from 'react-native';
 import { mobileSyncEngine, scanEventWindowMedia } from './mediaWatcher';
 import type { GuestSession } from '../types';
 
-const CHANNEL_ID = 'eventsync-live-toggle-v3';
+const CHANNEL_ID = 'eventsync-live-toggle-v4';
 const CATEGORY_ON = 'EVENTSYNC_ON';
 const CATEGORY_PAUSED = 'EVENTSYNC_PAUSED';
 const NOTIFICATION_ID = 'eventsync-live-notification';
 const ACTIVE_SESSION_KEY = 'eventsync.active_guest_session.v1';
+const BG_NOTIFICATION_TASK = 'EVENTSYNC_BG_NOTIFICATION_ACTION';
 
 export const ACTION_PAUSE_SYNC = 'eventsync_pause';
 export const ACTION_RESUME_SYNC = 'eventsync_resume';
 export const ACTION_STOP_SYNC = 'eventsync_stop';
 
 let categoriesReady = false;
+let taskRegistered = false;
 
 try {
   Notifications.setNotificationHandler({
@@ -35,8 +38,9 @@ async function loadActiveSession(): Promise<GuestSession | null> {
   return raw ? (JSON.parse(raw) as GuestSession) : null;
 }
 
-async function handleNotificationAction(actionId?: string) {
-  if (!actionId) return;
+export async function handleNotificationAction(actionId?: string) {
+  if (!actionId || actionId === Notifications.DEFAULT_ACTION_IDENTIFIER) return;
+  await mobileSyncEngine.init();
   const session = await loadActiveSession();
 
   if (actionId === ACTION_PAUSE_SYNC) {
@@ -68,11 +72,38 @@ async function handleNotificationAction(actionId?: string) {
   }
 }
 
-// Safe no-op kept so App.tsx stays clean
-export function registerForegroundSyncHeadlessHandlers() {}
+/**
+ * Registers the official Expo background notification task at module root (App.tsx)
+ * so tapping Pause Sync / Resume Sync in the shade works even when EventSync is backgrounded.
+ */
+export function registerForegroundSyncHeadlessHandlers() {
+  if (taskRegistered) return;
+  taskRegistered = true;
+  try {
+    if (!TaskManager.isTaskDefined(BG_NOTIFICATION_TASK)) {
+      TaskManager.defineTask(BG_NOTIFICATION_TASK, async ({ data, error }) => {
+        if (error || !data) return;
+        const payload = data as { actionIdentifier?: string };
+        await handleNotificationAction(payload.actionIdentifier);
+      });
+    }
+    Notifications.registerTaskAsync(BG_NOTIFICATION_TASK).catch(() => {});
+  } catch (err) {
+    console.warn('[EventSync] BG notification task skipped:', err);
+  }
+}
 
 export function attachForegroundNotificationListener() {
   try {
+    // Also process any action tap that happened right before returning to the app
+    Notifications.getLastNotificationResponseAsync()
+      .then((res) => {
+        if (res?.actionIdentifier) {
+          handleNotificationAction(res.actionIdentifier).catch(() => {});
+        }
+      })
+      .catch(() => {});
+
     const sub = Notifications.addNotificationResponseReceivedListener((response) => {
       handleNotificationAction(response.actionIdentifier).catch(() => {});
     });
@@ -87,7 +118,7 @@ async function ensureCategories() {
   if (Platform.OS === 'android') {
     await Notifications.setNotificationChannelAsync(CHANNEL_ID, {
       name: 'EventSync Live Camera Toggle',
-      importance: Notifications.AndroidImportance.DEFAULT,
+      importance: Notifications.AndroidImportance.HIGH,
       enableVibrate: false,
     });
   }

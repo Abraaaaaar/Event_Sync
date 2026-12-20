@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -17,21 +17,23 @@ interface Props {
 }
 
 export function GuestJoinScreen({ onJoined }: Props) {
-  const [inviteCode, setInviteCode] = useState('');
+  const nameInputRef = useRef<TextInput | null>(null);
   const [displayName, setDisplayName] = useState('');
+  const [inviteCode, setInviteCode] = useState('');
+  const [qrScannedBanner, setQrScannedBanner] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [permission, requestPermission] = useCameraPermissions();
 
   async function submitJoin(codeToUse: string) {
-    const clean = codeToUse.replace(/^eventsync:\/\/join\//i, '').trim();
+    const clean = codeToUse.replace(/^eventsync:\/\/join\//i, '').trim().toUpperCase();
     if (clean.length < 4) {
       Alert.alert('Invalid Code', 'Enter the 6-character invite code or scan the event QR code.');
       return;
     }
     setLoading(true);
     try {
-      const session = await eventSyncApi.joinEvent(clean, displayName || 'Guest');
+      const session = await eventSyncApi.joinEvent(clean, displayName.trim() || 'Guest');
       setScannerOpen(false);
       onJoined(session);
     } catch (err: any) {
@@ -62,9 +64,18 @@ export function GuestJoinScreen({ onJoined }: Props) {
           barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
           onMountError={(e) => Alert.alert('Scanner Error', e?.message || 'Could not start camera.')}
           onBarcodeScanned={({ data }) => {
-            if (!loading && data) {
-              setInviteCode(data);
-              submitJoin(data);
+            if (loading || !data) return;
+            const extracted = data.replace(/^eventsync:\/\/join\//i, '').trim().toUpperCase();
+            setInviteCode(extracted);
+            setScannerOpen(false);
+
+            // If guest already entered their name, join immediately;
+            // otherwise prompt them to enter their name first so it doesn't default to "Guest".
+            if (displayName.trim().length > 0) {
+              submitJoin(extracted);
+            } else {
+              setQrScannedBanner(true);
+              setTimeout(() => nameInputRef.current?.focus(), 200);
             }
           }}
         />
@@ -81,7 +92,27 @@ export function GuestJoinScreen({ onJoined }: Props) {
   return (
     <View style={styles.container}>
       <Text style={styles.heading}>Join an Event</Text>
-      <Text style={styles.subtitle}>No account or password needed. Scan the venue QR or enter the code.</Text>
+      <Text style={styles.subtitle}>No password needed. Enter your name, then scan the QR code or type the code.</Text>
+
+      {qrScannedBanner && (
+        <View style={styles.scannedBanner}>
+          <Text style={styles.scannedText}>
+            QR scanned ({inviteCode})! Enter your name below and tap Join Event.
+          </Text>
+        </View>
+      )}
+
+      <Text style={styles.label}>Your Name</Text>
+      <TextInput
+        ref={nameInputRef}
+        style={styles.input}
+        value={displayName}
+        onChangeText={(t) => {
+          setDisplayName(t);
+          if (qrScannedBanner && t.trim().length > 0) setQrScannedBanner(false);
+        }}
+        placeholder="e.g., Alex"
+      />
 
       <TouchableOpacity style={styles.scanBtn} onPress={openScanner}>
         <Text style={styles.scanBtnText}>Scan Event QR Code</Text>
@@ -99,14 +130,6 @@ export function GuestJoinScreen({ onJoined }: Props) {
         maxLength={12}
       />
 
-      <Text style={styles.label}>Your Name (Optional)</Text>
-      <TextInput
-        style={styles.input}
-        value={displayName}
-        onChangeText={setDisplayName}
-        placeholder="e.g., Alex"
-      />
-
       <TouchableOpacity style={styles.joinBtn} onPress={() => submitJoin(inviteCode)} disabled={loading}>
         {loading ? <ActivityIndicator color="#fff" /> : <Text style={styles.joinBtnText}>Join Event</Text>}
       </TouchableOpacity>
@@ -117,11 +140,20 @@ export function GuestJoinScreen({ onJoined }: Props) {
 const styles = StyleSheet.create({
   container: { flex: 1, padding: 24, backgroundColor: '#F8FAFC' },
   heading: { fontSize: 26, fontWeight: '700', color: '#0F172A', marginBottom: 6 },
-  subtitle: { fontSize: 14, color: '#475569', marginBottom: 24, lineHeight: 20 },
-  scanBtn: { backgroundColor: '#2563EB', borderRadius: 12, paddingVertical: 15, alignItems: 'center' },
+  subtitle: { fontSize: 14, color: '#475569', marginBottom: 18, lineHeight: 20 },
+  scannedBanner: {
+    backgroundColor: '#DCFCE7',
+    borderWidth: 1,
+    borderColor: '#86EFAC',
+    borderRadius: 10,
+    padding: 12,
+    marginBottom: 12,
+  },
+  scannedText: { color: '#166534', fontWeight: '700', fontSize: 13 },
+  scanBtn: { marginTop: 16, backgroundColor: '#2563EB', borderRadius: 12, paddingVertical: 15, alignItems: 'center' },
   scanBtnText: { color: '#FFFFFF', fontSize: 16, fontWeight: '700' },
-  divider: { textAlign: 'center', color: '#94A3B8', fontSize: 11, fontWeight: '700', marginVertical: 20, letterSpacing: 1 },
-  label: { fontSize: 13, fontWeight: '600', color: '#334155', marginBottom: 6, marginTop: 10 },
+  divider: { textAlign: 'center', color: '#94A3B8', fontSize: 11, fontWeight: '700', marginVertical: 18, letterSpacing: 1 },
+  label: { fontSize: 13, fontWeight: '600', color: '#334155', marginBottom: 6, marginTop: 6 },
   input: {
     backgroundColor: '#FFFFFF',
     borderWidth: 1,
@@ -133,7 +165,7 @@ const styles = StyleSheet.create({
     color: '#0F172A',
   },
   codeInput: { letterSpacing: 3, fontWeight: '700', fontSize: 18 },
-  joinBtn: { marginTop: 24, backgroundColor: '#0F172A', borderRadius: 12, paddingVertical: 15, alignItems: 'center' },
+  joinBtn: { marginTop: 22, backgroundColor: '#0F172A', borderRadius: 12, paddingVertical: 15, alignItems: 'center' },
   joinBtnText: { color: '#FFFFFF', fontSize: 16, fontWeight: '700' },
   scannerContainer: { flex: 1, backgroundColor: '#000' },
   scannerOverlay: {
