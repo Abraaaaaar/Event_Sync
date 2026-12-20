@@ -1,4 +1,4 @@
-import * as MediaLibrary from 'expo-media-library';
+import * as MediaLibrary from 'expo-media-library/legacy';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Crypto from 'expo-crypto';
 import * as Network from 'expo-network';
@@ -168,8 +168,8 @@ export async function scanEventWindowMediaWithDiagnostics(event: EventRecord): P
 
   const page = await MediaLibrary.getAssetsAsync({
     first: 30,
-    mediaType: [MediaLibrary.MediaType.photo, MediaLibrary.MediaType.video],
-    sortBy: [[MediaLibrary.SortBy.modificationTime, false]],
+    mediaType: [MediaLibrary.MediaType?.photo || 'photo', MediaLibrary.MediaType?.video || 'video'] as any,
+    sortBy: [[MediaLibrary.SortBy?.modificationTime || 'modificationTime', false]] as any,
   });
 
   const diag: ScanDiagnostics = {
@@ -200,8 +200,8 @@ export async function scanEventWindowMediaWithDiagnostics(event: EventRecord): P
     try {
       const info = await MediaLibrary.getAssetInfoAsync(asset);
       const ext = asset.mediaType === 'video' ? 'mp4' : 'jpg';
-      const preferred = info.localUri || asset.uri;
-      const fallback = asset.uri;
+      const preferred = asset.uri && asset.uri.startsWith('content://') ? asset.uri : (info.localUri || asset.uri);
+      const fallback = preferred === asset.uri ? info.localUri : asset.uri;
 
       const readableUri = await ensureReadableCacheUri(preferred, fallback, asset.id, ext);
       const fileInfo = await FileSystem.getInfoAsync(readableUri);
