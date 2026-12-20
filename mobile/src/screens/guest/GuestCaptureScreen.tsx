@@ -6,7 +6,8 @@ import * as FileSystem from 'expo-file-system/legacy';
 import {
   mobileSyncEngine,
   requestMediaLibraryAccess,
-  scanEventWindowMedia,
+  scanEventWindowMediaWithDiagnostics,
+  type ScanDiagnostics,
 } from '../../services/mediaWatcher';
 import {
   displayForegroundNotification,
@@ -29,8 +30,11 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
   const [facing, setFacing] = useState<'back' | 'front'>('back');
   const [fgServiceActive, setFgServiceActive] = useState(false);
   const [mediaPermGranted, setMediaPermGranted] = useState(false);
+  const [lastDiag, setLastDiag] = useState<ScanDiagnostics | null>(null);
+  const [scanError, setScanError] = useState<string | null>(null);
 
   const pendingCount = queue.filter((q) => ['queued', 'uploading', 'waiting_wifi'].includes(q.status)).length;
+  const completedCount = queue.filter((q) => q.status === 'completed' || q.status === 'duplicate').length;
 
   useEffect(() => {
     const unsub = mobileSyncEngine.subscribe((q, s) => {
@@ -40,12 +44,11 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
     return unsub;
   }, []);
 
-  // Request Photo Library permission immediately + start persistent notification toggle
   useEffect(() => {
     let mounted = true;
     requestMediaLibraryAccess()
-      .then((ok) => {
-        if (mounted) setMediaPermGranted(ok);
+      .then((res) => {
+        if (mounted) setMediaPermGranted(res.granted);
       })
       .catch(() => {});
 
@@ -58,7 +61,6 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
     };
   }, [session]);
 
-  // Keep notification synced with pause/queue state
   useEffect(() => {
     if (!fgServiceActive) return;
     displayForegroundNotification({
@@ -68,16 +70,17 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
     }).catch(() => {});
   }, [fgServiceActive, session.event.title, settings.syncPaused, pendingCount]);
 
-  // Watch normal phone camera roll: on mount, on MediaLibrary change, on AppState active, and every 8s
   useEffect(() => {
     if (!mediaPermGranted) return;
 
     const runSync = async () => {
       if (settings.autoWatchCameraRoll && !settings.syncPaused) {
         try {
-          await scanEventWindowMedia(session.event);
-        } catch {
-          // Ignore transient scan errors
+          const diag = await scanEventWindowMediaWithDiagnostics(session.event);
+          setLastDiag(diag);
+          setScanError(diag.errors.length > 0 ? diag.errors[0] : null);
+        } catch (err: any) {
+          setScanError(err?.message || 'Camera roll scan failed');
         }
       }
       await mobileSyncEngine.processQueue({ token: session.token });
@@ -132,15 +135,25 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
 
   async function handleManualScan() {
     try {
-      const ok = await requestMediaLibraryAccess();
-      setMediaPermGranted(ok);
-      const count = await scanEventWindowMedia(session.event);
+      const perm = await requestMediaLibraryAccess();
+      setMediaPermGranted(perm.granted);
+      const diag = await scanEventWindowMediaWithDiagnostics(session.event);
+      setLastDiag(diag);
+      setScanError(diag.errors.length > 0 ? diag.errors[0] : null);
       await mobileSyncEngine.processQueue({ token: session.token });
+
+      const errLine = diag.errors.length > 0 ? `\nError: ${diag.errors[0]}` : '';
+      const limitedHint =
+        diag.permissionAccess === 'limited'
+          ? '\nNote: Photo permission is set to Limited. Switch to "Allow all" in Android Settings so new camera shots appear.'
+          : '';
+
       Alert.alert(
-        'Camera Roll Synced',
-        `Added ${count} new event-window item(s). Any shots taken while Sync was Paused were skipped.`
+        'Camera Roll Sync Report',
+        `Scanned: ${diag.scanned} | In Window: ${diag.inWindow}\nNewly Queued: ${diag.added} | Already Synced: ${diag.skippedDuplicate} | Skipped (Paused): ${diag.skippedPaused}\nNewest Photo: ${diag.newestAssetTime || 'None'}${errLine}${limitedHint}`
       );
     } catch (err: any) {
+      setScanError(err?.message || 'Scan failed');
       Alert.alert('Scan Error', err?.message || 'Could not scan photo library.');
     }
   }
@@ -148,7 +161,7 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
   async function handleTogglePause() {
     const updated = await mobileSyncEngine.setSyncPaused(!settings.syncPaused);
     if (!updated.syncPaused) {
-      await scanEventWindowMedia(session.event).catch(() => {});
+      await scanEventWindowMediaWithDiagnostics(session.event).catch(() => {});
       mobileSyncEngine.processQueue({ token: session.token });
     }
   }
@@ -163,7 +176,7 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
           <Text style={styles.statusText}>
             {settings.syncPaused
               ? 'Sync Paused — normal camera shots skipped'
-              : `Auto-Sync ON • ${pendingCount} pending`}
+              : `Auto-Sync ON • ${completedCount} uploaded, ${pendingCount} pending`}
           </Text>
         </View>
         <TouchableOpacity
@@ -176,9 +189,11 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
 
       <View style={styles.shadeTip}>
         <Text style={styles.shadeTipText}>
-          {mediaPermGranted
-            ? 'Normal phone camera sync is active. Swipe down anytime to Pause/Resume from the notification bar.'
-            : 'Tap "Sync Roll" and allow Photos & Videos access to auto-sync photos from your normal phone camera.'}
+          {scanError
+            ? `Roll Warning: ${scanError}`
+            : lastDiag
+            ? `Roll active (${lastDiag.permissionAccess}): scanned ${lastDiag.scanned}, ${lastDiag.inWindow} in window. Tap "Sync Roll" for full report.`
+            : 'Allow "All photos & videos" access so shots from your normal phone camera sync automatically.'}
         </Text>
       </View>
 

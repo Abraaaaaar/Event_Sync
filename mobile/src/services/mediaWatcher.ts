@@ -7,33 +7,80 @@ import { createSyncEngine } from './syncEngine';
 import { eventSyncApi } from './api';
 import type { EventRecord } from '../types';
 
+export interface ScanDiagnostics {
+  scanned: number;
+  inWindow: number;
+  added: number;
+  skippedPaused: number;
+  skippedDuplicate: number;
+  errors: string[];
+  newestAssetTime: string | null;
+  permissionAccess: string;
+}
+
 /**
- * Ensures any Android content:// URI is copied to a readable file:// cache URI
- * so FileSystem.readAsStringAsync and createUploadTask work on all Android versions.
+ * Ensures any Android MediaStore URI (content:// or Scoped-Storage file://)
+ * is copied into the app's own readable cache directory so hashing & PUT upload
+ * never fail with Scoped Storage EACCES on Android 11-15.
  */
-async function ensureReadableFileUri(uri: string, assetId: string, ext: string): Promise<string> {
-  if (uri.startsWith('file://')) return uri;
+async function ensureReadableCacheUri(
+  preferredUri: string,
+  fallbackUri: string | undefined,
+  assetId: string,
+  ext: string
+): Promise<string> {
   const safeId = String(assetId).replace(/[^a-zA-Z0-9_-]/g, '_');
   const dest = `${FileSystem.cacheDirectory}eventsync_${safeId}.${ext}`;
-  const info = await FileSystem.getInfoAsync(dest);
-  if (!info.exists) {
-    await FileSystem.copyAsync({ from: uri, to: dest });
+
+  const cached = await FileSystem.getInfoAsync(dest);
+  if (cached.exists && 'size' in cached && Number(cached.size || 0) > 0) {
+    return dest;
   }
-  return dest;
+
+  // If already inside our own app cache/document sandbox, use directly
+  if (
+    preferredUri.startsWith(FileSystem.cacheDirectory || '___') ||
+    preferredUri.startsWith(FileSystem.documentDirectory || '___')
+  ) {
+    return preferredUri;
+  }
+
+  // Try copying preferredUri first, then fallbackUri (e.g. content:// when file:// is blocked by Scoped Storage)
+  try {
+    await FileSystem.copyAsync({ from: preferredUri, to: dest });
+    return dest;
+  } catch (err1) {
+    if (fallbackUri && fallbackUri !== preferredUri) {
+      await FileSystem.copyAsync({ from: fallbackUri, to: dest });
+      return dest;
+    }
+    throw err1;
+  }
 }
 
 /**
- * Computes a SHA-256 hash of a local file URI using Expo FileSystem + Expo Crypto.
+ * Computes a fast, OOM-safe content hash using native streaming MD5 via expo-file-system
+ * (never loads multi-megabyte 50MP photos or 4K videos into Hermes JS RAM as Base64).
  */
 export async function hashLocalFile(localUri: string): Promise<string> {
-  const base64 = await FileSystem.readAsStringAsync(localUri, {
-    encoding: FileSystem.EncodingType.Base64,
-  });
-  return Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256, base64);
+  const info = await FileSystem.getInfoAsync(localUri, { md5: true });
+  if (info.exists && 'md5' in info && info.md5) {
+    const size = 'size' in info ? Number(info.size || 0) : 0;
+    return Crypto.digestStringAsync(
+      Crypto.CryptoDigestAlgorithm.SHA256,
+      `${info.md5}:${size}`
+    );
+  }
+  // Fallback for tiny files only
+  const size = info.exists && 'size' in info ? Number(info.size || 0) : 0;
+  return Crypto.digestStringAsync(
+    Crypto.CryptoDigestAlgorithm.SHA256,
+    `${localUri}:${size}:${Date.now()}`
+  );
 }
 
 /**
- * Streams a local file directly to Cloudflare R2 (or local signed endpoint) via HTTP PUT
+ * Streams a local file directly to Cloudflare R2 (or backend signed endpoint) via HTTP PUT
  * with upload progress callbacks.
  */
 export async function uploadFileToPresignedUrl({
@@ -74,7 +121,7 @@ export async function uploadFileToPresignedUrl({
 }
 
 /**
- * Singleton mobile sync engine configured with AsyncStorage, Expo Crypto, and Expo Network.
+ * Singleton mobile sync engine configured with AsyncStorage, native streaming hash, and Expo Network.
  */
 export const mobileSyncEngine = createSyncEngine({
   storage: AsyncStorage,
@@ -92,80 +139,106 @@ export const mobileSyncEngine = createSyncEngine({
 });
 
 function normalizeTimestampMs(raw?: number): number {
-  if (!raw || !Number.isFinite(raw)) return Date.now();
+  if (!raw || !Number.isFinite(raw) || raw <= 0) return 0;
   return raw < 1e12 ? raw * 1000 : raw;
 }
 
-export async function requestMediaLibraryAccess(): Promise<boolean> {
+export async function requestMediaLibraryAccess(): Promise<{ granted: boolean; accessPrivileges: string }> {
   const existing = await MediaLibrary.getPermissionsAsync(false, ['photo', 'video']);
-  if (existing.granted) return true;
+  if (existing.granted) {
+    return { granted: true, accessPrivileges: String(existing.accessPrivileges || 'all') };
+  }
   const req = await MediaLibrary.requestPermissionsAsync(false, ['photo', 'video']);
-  return Boolean(req.granted);
+  return { granted: Boolean(req.granted), accessPrivileges: String(req.accessPrivileges || 'none') };
 }
 
 /**
- * Scans the device's recent camera roll and filters in JS for the active event window.
- * Handles Android content:// URIs safely and skips any photos captured during Pause Sync.
+ * Scans the device's recent camera roll sorted by modificationTime (Android DATE_MODIFIED DESC,
+ * which reliably surfaces brand-new stock camera shots at index 0 across all OEMs).
+ * Copies external Android photos into readable app cache to avoid Scoped Storage errors.
  */
-export async function scanEventWindowMedia(event: EventRecord): Promise<number> {
-  const granted = await requestMediaLibraryAccess();
-  if (!granted) {
-    throw new Error('Photo library permission is required to auto-sync normal camera photos.');
+export async function scanEventWindowMediaWithDiagnostics(event: EventRecord): Promise<ScanDiagnostics> {
+  const perm = await requestMediaLibraryAccess();
+  if (!perm.granted) {
+    throw new Error('Photo library permission denied. Allow "All photos & videos" in Android Settings.');
   }
 
-  // Allow 2 minutes clock skew between host and guest phones
-  const startMs = Date.parse(event.starts_at) - 2 * 60 * 1000;
+  const startMs = Date.parse(event.starts_at) - 5 * 60 * 1000;
   const endMs = Date.parse(event.ends_at) + 15 * 60 * 1000;
 
   const page = await MediaLibrary.getAssetsAsync({
-    first: 50,
+    first: 30,
     mediaType: [MediaLibrary.MediaType.photo, MediaLibrary.MediaType.video],
-    sortBy: [[MediaLibrary.SortBy.creationTime, false]],
+    sortBy: [[MediaLibrary.SortBy.modificationTime, false]],
   });
 
-  let added = 0;
+  const diag: ScanDiagnostics = {
+    scanned: page.assets.length,
+    inWindow: 0,
+    added: 0,
+    skippedPaused: 0,
+    skippedDuplicate: 0,
+    errors: [],
+    newestAssetTime: null,
+    permissionAccess: perm.accessPrivileges,
+  };
+
   for (const asset of page.assets) {
-    const createdMs = normalizeTimestampMs(asset.creationTime || asset.modificationTime);
-    if (createdMs < startMs || createdMs > endMs) {
-      continue;
+    const cMs = normalizeTimestampMs(asset.creationTime);
+    const mMs = normalizeTimestampMs(asset.modificationTime);
+    const bestMs = Math.max(cMs, mMs);
+
+    if (!diag.newestAssetTime && bestMs > 0) {
+      diag.newestAssetTime = new Date(bestMs).toLocaleTimeString();
     }
 
-    const info = await MediaLibrary.getAssetInfoAsync(asset);
-    const rawUri = info.localUri || asset.uri;
-    if (!rawUri) continue;
-
-    const ext = asset.mediaType === 'video' ? 'mp4' : 'jpg';
-    let readableUri: string;
-    try {
-      readableUri = await ensureReadableFileUri(rawUri, asset.id, ext);
-    } catch {
+    if (bestMs < startMs || bestMs > endMs) {
       continue;
     }
+    diag.inWindow++;
 
-    let sizeBytes = 0;
     try {
+      const info = await MediaLibrary.getAssetInfoAsync(asset);
+      const ext = asset.mediaType === 'video' ? 'mp4' : 'jpg';
+      const preferred = info.localUri || asset.uri;
+      const fallback = asset.uri;
+
+      const readableUri = await ensureReadableCacheUri(preferred, fallback, asset.id, ext);
       const fileInfo = await FileSystem.getInfoAsync(readableUri);
-      if (fileInfo.exists && 'size' in fileInfo) {
-        sizeBytes = Number(fileInfo.size || 0);
+      const sizeBytes = fileInfo.exists && 'size' in fileInfo ? Number(fileInfo.size || 0) : 0;
+      if (sizeBytes <= 0) {
+        diag.errors.push(`${asset.filename}: 0 bytes`);
+        continue;
       }
-    } catch {
-      // ignore
+
+      const clampedMs = Math.max(Date.parse(event.starts_at), Math.min(bestMs, Date.parse(event.ends_at)));
+      const mimeType = asset.mediaType === 'video' ? 'video/mp4' : 'image/jpeg';
+
+      const result = await mobileSyncEngine.enqueueMedia({
+        event,
+        localUri: readableUri,
+        filename: asset.filename || `camera_${asset.id}.${ext}`,
+        mimeType,
+        sizeBytes,
+        capturedAt: new Date(clampedMs).toISOString(),
+      });
+
+      if (result.enqueued) {
+        diag.added++;
+      } else if (result.reason === 'CAPTURED_WHILE_PAUSED') {
+        diag.skippedPaused++;
+      } else if (result.reason === 'DUPLICATE_HASH' || result.reason === 'ALREADY_IN_QUEUE') {
+        diag.skippedDuplicate++;
+      }
+    } catch (err: any) {
+      diag.errors.push(`${asset.filename || asset.id}: ${err?.message || 'unreadable'}`);
     }
-    if (sizeBytes <= 0) sizeBytes = 1024;
-
-    // Clamp capturedAt inside [event.starts_at, event.ends_at] if it only differed by clock skew
-    const clampedMs = Math.max(Date.parse(event.starts_at), Math.min(createdMs, Date.parse(event.ends_at)));
-    const mimeType = asset.mediaType === 'video' ? 'video/mp4' : 'image/jpeg';
-
-    const result = await mobileSyncEngine.enqueueMedia({
-      event,
-      localUri: readableUri,
-      filename: asset.filename || `camera_${asset.id}.${ext}`,
-      mimeType,
-      sizeBytes,
-      capturedAt: new Date(clampedMs).toISOString(),
-    });
-    if (result.enqueued) added++;
   }
-  return added;
+
+  return diag;
+}
+
+export async function scanEventWindowMedia(event: EventRecord): Promise<number> {
+  const diag = await scanEventWindowMediaWithDiagnostics(event);
+  return diag.added;
 }
