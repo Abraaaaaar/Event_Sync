@@ -1,0 +1,14 @@
+{
+  "name": "eventsync-backend",
+  "version": "1.0.0",
+  "description": "EventSync API server, AWS SigV4 R2 presigner, and bulk ZIP exporter",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
