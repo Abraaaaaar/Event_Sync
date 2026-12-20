@@ -8,6 +8,21 @@ import { eventSyncApi } from './api';
 import type { EventRecord } from '../types';
 
 /**
+ * Ensures any Android content:// URI is copied to a readable file:// cache URI
+ * so FileSystem.readAsStringAsync and createUploadTask work on all Android versions.
+ */
+async function ensureReadableFileUri(uri: string, assetId: string, ext: string): Promise<string> {
+  if (uri.startsWith('file://')) return uri;
+  const safeId = String(assetId).replace(/[^a-zA-Z0-9_-]/g, '_');
+  const dest = `${FileSystem.cacheDirectory}eventsync_${safeId}.${ext}`;
+  const info = await FileSystem.getInfoAsync(dest);
+  if (!info.exists) {
+    await FileSystem.copyAsync({ from: uri, to: dest });
+  }
+  return dest;
+}
+
+/**
  * Computes a SHA-256 hash of a local file URI using Expo FileSystem + Expo Crypto.
  */
 export async function hashLocalFile(localUri: string): Promise<string> {
@@ -76,9 +91,6 @@ export const mobileSyncEngine = createSyncEngine({
   },
 });
 
-/**
- * Normalizes Android/iOS MediaLibrary timestamps (some Android OEMs return seconds instead of ms).
- */
 function normalizeTimestampMs(raw?: number): number {
   if (!raw || !Number.isFinite(raw)) return Date.now();
   return raw < 1e12 ? raw * 1000 : raw;
@@ -92,9 +104,8 @@ export async function requestMediaLibraryAccess(): Promise<boolean> {
 }
 
 /**
- * Scans the device's recent camera roll and filters strictly in JS for the active
- * event window (avoids Android OEM bugs with native createdAfter/createdBefore queries).
- * Any photo captured during a Pause Sync interval is skipped by mobileSyncEngine.
+ * Scans the device's recent camera roll and filters in JS for the active event window.
+ * Handles Android content:// URIs safely and skips any photos captured during Pause Sync.
  */
 export async function scanEventWindowMedia(event: EventRecord): Promise<number> {
   const granted = await requestMediaLibraryAccess();
@@ -102,7 +113,8 @@ export async function scanEventWindowMedia(event: EventRecord): Promise<number> 
     throw new Error('Photo library permission is required to auto-sync normal camera photos.');
   }
 
-  const startMs = Date.parse(event.starts_at);
+  // Allow 2 minutes clock skew between host and guest phones
+  const startMs = Date.parse(event.starts_at) - 2 * 60 * 1000;
   const endMs = Date.parse(event.ends_at) + 15 * 60 * 1000;
 
   const page = await MediaLibrary.getAssetsAsync({
@@ -119,28 +131,39 @@ export async function scanEventWindowMedia(event: EventRecord): Promise<number> 
     }
 
     const info = await MediaLibrary.getAssetInfoAsync(asset);
-    const localUri = info.localUri || asset.uri;
-    if (!localUri) continue;
+    const rawUri = info.localUri || asset.uri;
+    if (!rawUri) continue;
+
+    const ext = asset.mediaType === 'video' ? 'mp4' : 'jpg';
+    let readableUri: string;
+    try {
+      readableUri = await ensureReadableFileUri(rawUri, asset.id, ext);
+    } catch {
+      continue;
+    }
 
     let sizeBytes = 0;
     try {
-      const fileInfo = await FileSystem.getInfoAsync(localUri);
+      const fileInfo = await FileSystem.getInfoAsync(readableUri);
       if (fileInfo.exists && 'size' in fileInfo) {
         sizeBytes = Number(fileInfo.size || 0);
       }
     } catch {
-      // Fallback for content:// URIs if needed
+      // ignore
     }
     if (sizeBytes <= 0) sizeBytes = 1024;
 
+    // Clamp capturedAt inside [event.starts_at, event.ends_at] if it only differed by clock skew
+    const clampedMs = Math.max(Date.parse(event.starts_at), Math.min(createdMs, Date.parse(event.ends_at)));
     const mimeType = asset.mediaType === 'video' ? 'video/mp4' : 'image/jpeg';
+
     const result = await mobileSyncEngine.enqueueMedia({
       event,
-      localUri,
-      filename: asset.filename || `camera_${asset.id}.${asset.mediaType === 'video' ? 'mp4' : 'jpg'}`,
+      localUri: readableUri,
+      filename: asset.filename || `camera_${asset.id}.${ext}`,
       mimeType,
       sizeBytes,
-      capturedAt: new Date(createdMs).toISOString(),
+      capturedAt: new Date(clampedMs).toISOString(),
     });
     if (result.enqueued) added++;
   }

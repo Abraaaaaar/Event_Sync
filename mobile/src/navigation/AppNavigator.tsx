@@ -7,7 +7,9 @@ import {
   SafeAreaView,
   Platform,
   StatusBar,
+  ActivityIndicator,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { HostCreateEventScreen } from '../screens/host/HostCreateEventScreen';
 import { HostQrShareScreen } from '../screens/host/HostQrShareScreen';
 import { HostGalleryScreen } from '../screens/host/HostGalleryScreen';
@@ -19,6 +21,8 @@ import { mobileSyncEngine } from '../services/mediaWatcher';
 import { stopForegroundSync } from '../services/foregroundSyncService';
 import type { EventRecord, GuestSession, HostSession } from '../types';
 
+const APP_STATE_KEY = 'eventsync.persisted_nav_state.v1';
+
 type Route =
   | 'role_select'
   | 'host_create'
@@ -29,7 +33,17 @@ type Route =
   | 'guest_capture'
   | 'guest_queue';
 
+interface PersistedState {
+  route: Route;
+  hostSession: HostSession | null;
+  hostEvent: EventRecord | null;
+  qrPayload: string;
+  webFallbackUrl: string;
+  guestSession: GuestSession | null;
+}
+
 export function AppNavigator() {
+  const [hydrated, setHydrated] = useState(false);
   const [route, setRoute] = useState<Route>('role_select');
   const [hostSession, setHostSession] = useState<HostSession | null>(null);
   const [hostEvent, setHostEvent] = useState<EventRecord | null>(null);
@@ -37,9 +51,59 @@ export function AppNavigator() {
   const [webFallbackUrl, setWebFallbackUrl] = useState('');
   const [guestSession, setGuestSession] = useState<GuestSession | null>(null);
 
+  // Restore saved Host/Guest session & active screen so switching to the stock Camera
+  // app or backgrounding EventSync NEVER resets your profile.
   useEffect(() => {
-    mobileSyncEngine.init();
+    let active = true;
+    (async () => {
+      try {
+        await mobileSyncEngine.init();
+        const raw = await AsyncStorage.getItem(APP_STATE_KEY);
+        if (raw && active) {
+          const saved = JSON.parse(raw) as Partial<PersistedState>;
+          if (saved.hostSession) setHostSession(saved.hostSession);
+          if (saved.hostEvent) setHostEvent(saved.hostEvent);
+          if (saved.qrPayload) setQrPayload(saved.qrPayload);
+          if (saved.webFallbackUrl) setWebFallbackUrl(saved.webFallbackUrl);
+          if (saved.guestSession) setGuestSession(saved.guestSession);
+
+          // Only restore a route if its required session data exists
+          if (saved.route === 'guest_capture' && saved.guestSession) {
+            setRoute('guest_capture');
+          } else if (saved.route === 'guest_queue' && saved.guestSession) {
+            setRoute('guest_queue');
+          } else if (saved.route === 'guest_consent' && saved.guestSession) {
+            setRoute('guest_consent');
+          } else if (saved.route === 'host_gallery' && saved.hostSession && saved.hostEvent) {
+            setRoute('host_gallery');
+          } else if (saved.route === 'host_qr' && saved.hostEvent) {
+            setRoute('host_qr');
+          }
+        }
+      } catch {
+        // Fallback to role_select if storage is corrupted
+      } finally {
+        if (active) setHydrated(true);
+      }
+    })();
+    return () => {
+      active = false;
+    };
   }, []);
+
+  // Persist every session/route change immediately to AsyncStorage
+  useEffect(() => {
+    if (!hydrated) return;
+    const state: PersistedState = {
+      route,
+      hostSession,
+      hostEvent,
+      qrPayload,
+      webFallbackUrl,
+      guestSession,
+    };
+    AsyncStorage.setItem(APP_STATE_KEY, JSON.stringify(state)).catch(() => {});
+  }, [hydrated, route, hostSession, hostEvent, qrPayload, webFallbackUrl, guestSession]);
 
   function renderHeader() {
     if (route === 'role_select') return null;
@@ -58,6 +122,14 @@ export function AppNavigator() {
     );
   }
 
+  if (!hydrated) {
+    return (
+      <SafeAreaView style={[styles.safe, styles.center]}>
+        <ActivityIndicator size="large" color="#2563EB" />
+      </SafeAreaView>
+    );
+  }
+
   return (
     <SafeAreaView style={styles.safe}>
       {renderHeader()}
@@ -70,9 +142,20 @@ export function AppNavigator() {
           </Text>
 
           {hostSession && hostEvent && (
-            <TouchableOpacity style={styles.resumeBtn} onPress={() => setRoute('host_gallery')}>
+            <TouchableOpacity
+              style={styles.resumeBtn}
+              onPress={() => setRoute('host_gallery')}
+              onLongPress={() => {
+                setHostSession(null);
+                setHostEvent(null);
+                setQrPayload('');
+                setWebFallbackUrl('');
+              }}
+            >
               <Text style={styles.btnTitle}>Open Host Gallery ({hostEvent.invite_code})</Text>
-              <Text style={styles.btnSub}>View synced photos, moderate & export ZIP for &quot;{hostEvent.title}&quot;</Text>
+              <Text style={styles.btnSub}>
+                &quot;{hostEvent.title}&quot; • Long-press to clear host session
+              </Text>
             </TouchableOpacity>
           )}
 
@@ -85,8 +168,10 @@ export function AppNavigator() {
                 setGuestSession(null);
               }}
             >
-              <Text style={styles.btnTitle}>Active Guest Event ({guestSession.event.invite_code})</Text>
-              <Text style={styles.btnSub}>Return to sync controls & queue (long-press to stop & leave)</Text>
+              <Text style={styles.btnTitle}>
+                Active Guest: {guestSession.participant.display_name} ({guestSession.event.invite_code})
+              </Text>
+              <Text style={styles.btnSub}>Return to sync controls & queue (long-press to leave event)</Text>
             </TouchableOpacity>
           )}
 
@@ -171,6 +256,7 @@ const styles = StyleSheet.create({
     backgroundColor: '#F8FAFC',
     paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight ?? 32) : 0,
   },
+  center: { alignItems: 'center', justifyContent: 'center' },
   topBar: {
     flexDirection: 'row',
     alignItems: 'center',
