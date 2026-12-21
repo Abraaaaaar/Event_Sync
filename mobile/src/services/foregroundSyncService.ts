@@ -1,16 +1,30 @@
 import * as Notifications from 'expo-notifications';
 import * as TaskManager from 'expo-task-manager';
+import * as MediaLibrary from 'expo-media-library/legacy';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Platform } from 'react-native';
-import { mobileSyncEngine, scanEventWindowMedia } from './mediaWatcher';
+import { AppState, Platform } from 'react-native';
+import {
+  mobileSyncEngine,
+  requestMediaLibraryAccess,
+  scanEventWindowMediaWithDiagnostics,
+  type ScanDiagnostics,
+} from './mediaWatcher';
+import {
+  createActionDeduplicator,
+  createNotificationDispatcher,
+  type NotificationPayload,
+} from './notificationThrottle';
 import type { GuestSession } from '../types';
 
-const CHANNEL_ID = 'eventsync-live-toggle-v4';
+// Version bumped to v5 so Android registers a new LOW-importance silent channel
+// (Android permanently caches channel importance per ID).
+const CHANNEL_ID = 'eventsync-live-toggle-v5';
 const CATEGORY_ON = 'EVENTSYNC_ON';
 const CATEGORY_PAUSED = 'EVENTSYNC_PAUSED';
 const NOTIFICATION_ID = 'eventsync-live-notification';
 const ACTIVE_SESSION_KEY = 'eventsync.active_guest_session.v1';
 const BG_NOTIFICATION_TASK = 'EVENTSYNC_BG_NOTIFICATION_ACTION';
+const SAFETY_POLL_MS = 10_000;
 
 export const ACTION_PAUSE_SYNC = 'eventsync_pause';
 export const ACTION_RESUME_SYNC = 'eventsync_resume';
@@ -19,13 +33,30 @@ export const ACTION_STOP_SYNC = 'eventsync_stop';
 let categoriesReady = false;
 let taskRegistered = false;
 
+// UI-independent singleton watcher state so background Resume immediately restores
+// MediaStore & sync listeners without opening Event Manager.
+let activeSession: GuestSession | null = null;
+let mediaLibSub: { remove(): void } | null = null;
+let appStateSub: { remove(): void } | null = null;
+let syncIntervalId: ReturnType<typeof setInterval> | null = null;
+let syncEngineUnsub: (() => void) | null = null;
+let syncCycleInFlight = false;
+let lastScanDiag: ScanDiagnostics | null = null;
+let lastScanError: string | null = null;
+
+type WatcherStatusListener = (diag: ScanDiagnostics | null, error: string | null) => void;
+const watcherListeners = new Set<WatcherStatusListener>();
+
+const actionDedup = createActionDeduplicator({ windowMs: 800 });
+
 try {
+  // Never pop heads-up alerts/banners when updating the persistent status notification in-app
   Notifications.setNotificationHandler({
     handleNotification: async () => ({
-      shouldShowAlert: true,
+      shouldShowAlert: false,
       shouldPlaySound: false,
       shouldSetBadge: false,
-      shouldShowBanner: true,
+      shouldShowBanner: false,
       shouldShowList: true,
     }),
   });
@@ -33,38 +64,282 @@ try {
   // Safe fallback
 }
 
-async function loadActiveSession(): Promise<GuestSession | null> {
-  const raw = await AsyncStorage.getItem(ACTIVE_SESSION_KEY);
-  return raw ? (JSON.parse(raw) as GuestSession) : null;
+async function ensureCategories() {
+  if (categoriesReady) return;
+  if (Platform.OS === 'android') {
+    await Notifications.setNotificationChannelAsync(CHANNEL_ID, {
+      name: 'EventSync Live Sync Status',
+      importance: Notifications.AndroidImportance.LOW,
+      enableVibrate: false,
+      showBadge: false,
+    });
+  }
+  await Notifications.setNotificationCategoryAsync(CATEGORY_ON, [
+    { identifier: ACTION_PAUSE_SYNC, buttonTitle: 'Pause Sync', options: { opensAppToForeground: false } },
+    { identifier: ACTION_STOP_SYNC, buttonTitle: 'Stop', options: { opensAppToForeground: false } },
+  ]);
+  await Notifications.setNotificationCategoryAsync(CATEGORY_PAUSED, [
+    { identifier: ACTION_RESUME_SYNC, buttonTitle: 'Resume Sync', options: { opensAppToForeground: false } },
+    { identifier: ACTION_STOP_SYNC, buttonTitle: 'Stop', options: { opensAppToForeground: false } },
+  ]);
+  categoriesReady = true;
 }
 
-export async function handleNotificationAction(actionId?: string) {
+const notificationDispatcher = createNotificationDispatcher({
+  minIntervalMs: 3000,
+  send: async (payload: NotificationPayload) => {
+    await ensureCategories();
+    const pendingCount = Number(payload.pendingCount || 0);
+    await Notifications.scheduleNotificationAsync({
+      identifier: NOTIFICATION_ID,
+      content: {
+        title: payload.syncPaused
+          ? `EventSync PAUSED • ${payload.eventTitle}`
+          : `EventSync ON • ${payload.eventTitle}`,
+        body: payload.syncPaused
+          ? 'Private mode: photos taken in your device camera will NOT upload.'
+          : `Auto-syncing device camera photos${pendingCount > 0 ? ` (${pendingCount} queued)` : ''}.`,
+        categoryIdentifier: payload.syncPaused ? CATEGORY_PAUSED : CATEGORY_ON,
+        sticky: true,
+        autoDismiss: false,
+        ...(Platform.OS === 'android' ? { channelId: CHANNEL_ID } : {}),
+      },
+      trigger: null,
+    });
+  },
+});
+
+function emitWatcherStatus() {
+  for (const listener of watcherListeners) {
+    try {
+      listener(lastScanDiag, lastScanError);
+    } catch {
+      // ignore UI subscriber errors
+    }
+  }
+}
+
+export function subscribeToSyncWatcherStatus(listener: WatcherStatusListener): () => void {
+  watcherListeners.add(listener);
+  listener(lastScanDiag, lastScanError);
+  return () => {
+    watcherListeners.delete(listener);
+  };
+}
+
+function getPendingCountForEvent(eventId: string): number {
+  return mobileSyncEngine
+    .getQueue(eventId)
+    .filter((q) => ['queued', 'uploading', 'waiting_wifi'].includes(q.status)).length;
+}
+
+async function loadActiveSession(): Promise<GuestSession | null> {
+  if (activeSession) return activeSession;
+  const raw = await AsyncStorage.getItem(ACTIVE_SESSION_KEY);
+  if (!raw) return null;
+  try {
+    activeSession = JSON.parse(raw) as GuestSession;
+    return activeSession;
+  } catch {
+    return null;
+  }
+}
+
+export async function updateActiveSyncSession(session: GuestSession): Promise<void> {
+  activeSession = session;
+  await AsyncStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(session));
+  const phase = session.event.upload_phase || 'open';
+  if (phase === 'closed' || phase === 'archived') {
+    pauseMediaWatchers();
+  }
+}
+
+export async function displayForegroundNotification(
+  payload: NotificationPayload,
+  options?: { force?: boolean }
+) {
+  try {
+    await notificationDispatcher.dispatch(payload, options);
+  } catch (err) {
+    console.warn('[EventSync Notification]', err);
+  }
+}
+
+function pauseMediaWatchers() {
+  if (mediaLibSub) {
+    mediaLibSub.remove();
+    mediaLibSub = null;
+  }
+  if (syncIntervalId) {
+    clearInterval(syncIntervalId);
+    syncIntervalId = null;
+  }
+}
+
+function detachAllWatchers() {
+  pauseMediaWatchers();
+  if (appStateSub) {
+    appStateSub.remove();
+    appStateSub = null;
+  }
+  if (syncEngineUnsub) {
+    syncEngineUnsub();
+    syncEngineUnsub = null;
+  }
+  activeSession = null;
+  lastScanDiag = null;
+  lastScanError = null;
+}
+
+/**
+ * Runs one coalesced camera-roll scan + upload queue cycle for the active guest session.
+ * Safe to invoke from MediaLibrary.addListener, AppState, notification Resume, or manual Sync Roll.
+ */
+export async function runBackgroundSyncCycle(
+  overrideSession?: GuestSession | null
+): Promise<ScanDiagnostics | null> {
+  if (syncCycleInFlight) return lastScanDiag;
+  syncCycleInFlight = true;
+  try {
+    await mobileSyncEngine.ensureInitialized();
+    const session = overrideSession || (await loadActiveSession());
+    if (!session || mobileSyncEngine.isEventHalted(session.event.id)) {
+      return null;
+    }
+
+    const settings = mobileSyncEngine.getSettings();
+    const phase = session.event.upload_phase || 'open';
+    const isClosed = phase === 'closed' || phase === 'archived';
+    const isMuted = Boolean(session.member?.uploads_muted);
+
+    if (isClosed) {
+      pauseMediaWatchers();
+      return lastScanDiag;
+    }
+
+    if (settings.syncPaused || isMuted) {
+      return lastScanDiag;
+    }
+
+    if (settings.autoWatchCameraRoll && (phase === 'open' || phase === 'flush')) {
+      try {
+        const diag = await scanEventWindowMediaWithDiagnostics(
+          session.event,
+          session.member?.capture_floor_at
+        );
+        lastScanDiag = diag;
+        lastScanError = diag.errors.length > 0 ? diag.errors[0] : null;
+      } catch (err: any) {
+        lastScanError = err?.message || 'Camera roll scan failed';
+      }
+      emitWatcherStatus();
+    }
+
+    await mobileSyncEngine.processQueue({ token: session.token, eventId: session.event.id });
+
+    // Coalesced / deduplicated notification update (never spams identical counts)
+    await displayForegroundNotification({
+      eventTitle: session.event.title,
+      syncPaused: mobileSyncEngine.getSettings().syncPaused,
+      pendingCount: getPendingCountForEvent(session.event.id),
+    });
+
+    return lastScanDiag;
+  } finally {
+    syncCycleInFlight = false;
+  }
+}
+
+/**
+ * Arms MediaLibrary listener, AppState listener, and periodic safety-net sync loop
+ * independent of any mounted React screen.
+ */
+export async function ensureBackgroundSyncWatchersActive(session: GuestSession): Promise<void> {
+  activeSession = session;
+  await AsyncStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(session));
+
+  const phase = session.event.upload_phase || 'open';
+  const isClosed = phase === 'closed' || phase === 'archived';
+  const isPaused = mobileSyncEngine.getSettings().syncPaused;
+
+  if (!syncEngineUnsub) {
+    syncEngineUnsub = mobileSyncEngine.subscribe((_queue, nextSettings) => {
+      if (!activeSession) return;
+      if (mobileSyncEngine.isEventHalted(activeSession.event.id)) return;
+      displayForegroundNotification({
+        eventTitle: activeSession.event.title,
+        syncPaused: nextSettings.syncPaused,
+        pendingCount: getPendingCountForEvent(activeSession.event.id),
+      }).catch(() => {});
+    });
+  }
+
+  if (!appStateSub) {
+    appStateSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active' && activeSession && !mobileSyncEngine.getSettings().syncPaused) {
+        runBackgroundSyncCycle(activeSession).catch(() => {});
+      }
+    });
+  }
+
+  if (isClosed || isPaused) {
+    pauseMediaWatchers();
+    return;
+  }
+
+  const perm = await requestMediaLibraryAccess().catch(() => ({ granted: false, accessPrivileges: 'none' }));
+  if (!perm.granted) {
+    lastScanError = 'Photo library permission needed to auto-sync device camera photos.';
+    emitWatcherStatus();
+    return;
+  }
+
+  if (!mediaLibSub) {
+    mediaLibSub = MediaLibrary.addListener(() => {
+      runBackgroundSyncCycle().catch(() => {});
+    });
+  }
+
+  if (!syncIntervalId) {
+    syncIntervalId = setInterval(() => {
+      runBackgroundSyncCycle().catch(() => {});
+    }, SAFETY_POLL_MS);
+  }
+}
+
+export async function handleNotificationAction(actionId?: string, responseKey?: string | null) {
   if (!actionId || actionId === Notifications.DEFAULT_ACTION_IDENTIFIER) return;
-  await mobileSyncEngine.init();
+  if (!actionDedup.shouldProcess(actionId, responseKey)) return;
+
+  await mobileSyncEngine.ensureInitialized();
   const session = await loadActiveSession();
 
   if (actionId === ACTION_PAUSE_SYNC) {
     if (!session || mobileSyncEngine.isEventHalted(session.event.id)) return;
     await mobileSyncEngine.setSyncPaused(true, session.event.id);
-    await displayForegroundNotification({
-      eventTitle: session.event.title,
-      syncPaused: true,
-      pendingCount: mobileSyncEngine
-        .getQueue(session.event.id)
-        .filter((q) => ['queued', 'uploading', 'waiting_wifi'].includes(q.status)).length,
-    });
+    pauseMediaWatchers();
+    await displayForegroundNotification(
+      {
+        eventTitle: session.event.title,
+        syncPaused: true,
+        pendingCount: getPendingCountForEvent(session.event.id),
+      },
+      { force: true }
+    );
   } else if (actionId === ACTION_RESUME_SYNC) {
     if (!session || mobileSyncEngine.isEventHalted(session.event.id)) return;
     await mobileSyncEngine.setSyncPaused(false, session.event.id);
-    await scanEventWindowMedia(session.event, session.member?.capture_floor_at).catch(() => {});
-    await mobileSyncEngine.processQueue({ token: session.token, eventId: session.event.id }).catch(() => {});
-    await displayForegroundNotification({
-      eventTitle: session.event.title,
-      syncPaused: false,
-      pendingCount: mobileSyncEngine
-        .getQueue(session.event.id)
-        .filter((q) => ['queued', 'uploading', 'waiting_wifi'].includes(q.status)).length,
-    });
+    // Immediately re-arm MediaLibrary & background sync watchers without requiring UI open
+    await ensureBackgroundSyncWatchersActive(session);
+    await displayForegroundNotification(
+      {
+        eventTitle: session.event.title,
+        syncPaused: false,
+        pendingCount: getPendingCountForEvent(session.event.id),
+      },
+      { force: true }
+    );
+    await runBackgroundSyncCycle(session).catch(() => {});
   } else if (actionId === ACTION_STOP_SYNC) {
     await stopForegroundSync();
   }
@@ -81,8 +356,18 @@ export function registerForegroundSyncHeadlessHandlers() {
     if (!TaskManager.isTaskDefined(BG_NOTIFICATION_TASK)) {
       TaskManager.defineTask(BG_NOTIFICATION_TASK, async ({ data, error }) => {
         if (error || !data) return;
-        const payload = data as { actionIdentifier?: string };
-        await handleNotificationAction(payload.actionIdentifier);
+        const payload = data as {
+          actionIdentifier?: string;
+          notification?: { date?: number; request?: { identifier?: string } };
+          response?: {
+            actionIdentifier?: string;
+            notification?: { date?: number; request?: { identifier?: string } };
+          };
+        };
+        const actionId = payload.actionIdentifier || payload.response?.actionIdentifier;
+        const notif = payload.notification || payload.response?.notification;
+        const responseKey = notif ? `${notif.request?.identifier || ''}:${notif.date || ''}` : null;
+        await handleNotificationAction(actionId, responseKey);
       });
     }
     Notifications.registerTaskAsync(BG_NOTIFICATION_TASK).catch(() => {});
@@ -93,17 +378,18 @@ export function registerForegroundSyncHeadlessHandlers() {
 
 export function attachForegroundNotificationListener() {
   try {
-    // Also process any action tap that happened right before returning to the app
     Notifications.getLastNotificationResponseAsync()
       .then((res) => {
         if (res?.actionIdentifier) {
-          handleNotificationAction(res.actionIdentifier).catch(() => {});
+          const responseKey = `${res.notification.request.identifier}:${res.notification.date}`;
+          handleNotificationAction(res.actionIdentifier, responseKey).catch(() => {});
         }
       })
       .catch(() => {});
 
     const sub = Notifications.addNotificationResponseReceivedListener((response) => {
-      handleNotificationAction(response.actionIdentifier).catch(() => {});
+      const responseKey = `${response.notification.request.identifier}:${response.notification.date}`;
+      handleNotificationAction(response.actionIdentifier, responseKey).catch(() => {});
     });
     return () => sub.remove();
   } catch {
@@ -111,76 +397,54 @@ export function attachForegroundNotificationListener() {
   }
 }
 
-async function ensureCategories() {
-  if (categoriesReady) return;
-  if (Platform.OS === 'android') {
-    await Notifications.setNotificationChannelAsync(CHANNEL_ID, {
-      name: 'EventSync Live Camera Toggle',
-      importance: Notifications.AndroidImportance.HIGH,
-      enableVibrate: false,
-    });
-  }
-  await Notifications.setNotificationCategoryAsync(CATEGORY_ON, [
-    { identifier: ACTION_PAUSE_SYNC, buttonTitle: 'Pause Sync', options: { opensAppToForeground: false } },
-    { identifier: ACTION_STOP_SYNC, buttonTitle: 'Stop', options: { opensAppToForeground: false } },
-  ]);
-  await Notifications.setNotificationCategoryAsync(CATEGORY_PAUSED, [
-    { identifier: ACTION_RESUME_SYNC, buttonTitle: 'Resume Sync', options: { opensAppToForeground: false } },
-    { identifier: ACTION_STOP_SYNC, buttonTitle: 'Stop', options: { opensAppToForeground: false } },
-  ]);
-  categoriesReady = true;
-}
-
-export async function displayForegroundNotification({
-  eventTitle,
-  syncPaused,
-  pendingCount = 0,
-}: {
-  eventTitle: string;
-  syncPaused: boolean;
-  pendingCount?: number;
-}) {
+/**
+ * Restores background sync watchers at app boot if an active guest session is persisted,
+ * so the guest never needs to manually open Event Manager to resume capture watching.
+ */
+export async function restoreForegroundSyncIfActive(): Promise<void> {
   try {
-    await ensureCategories();
-    await Notifications.scheduleNotificationAsync({
-      identifier: NOTIFICATION_ID,
-      content: {
-        title: syncPaused ? `EventSync PAUSED • ${eventTitle}` : `EventSync ON • ${eventTitle}`,
-        body: syncPaused
-          ? 'Private mode: photos taken in your camera now will NOT upload.'
-          : `Normal camera photos auto-sync${pendingCount > 0 ? ` (${pendingCount} queued)` : ''}.`,
-        categoryIdentifier: syncPaused ? CATEGORY_PAUSED : CATEGORY_ON,
-        sticky: true,
-        autoDismiss: false,
-        ...(Platform.OS === 'android' ? { channelId: CHANNEL_ID } : {}),
-      },
-      trigger: null,
-    });
-  } catch (err) {
-    console.warn('[EventSync Notification]', err);
+    await mobileSyncEngine.ensureInitialized();
+    const session = await loadActiveSession();
+    if (!session || mobileSyncEngine.isEventHalted(session.event.id)) return;
+    await ensureBackgroundSyncWatchersActive(session);
+    if (!mobileSyncEngine.getSettings().syncPaused) {
+      runBackgroundSyncCycle(session).catch(() => {});
+    }
+  } catch {
+    // non-fatal boot recovery
   }
 }
 
 export async function startForegroundSync(session: GuestSession): Promise<boolean> {
   try {
+    await mobileSyncEngine.ensureInitialized();
+    activeSession = session;
     await AsyncStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(session));
+
     const { status: existing } = await Notifications.getPermissionsAsync();
     let finalStatus = existing;
     if (existing !== 'granted') {
       const req = await Notifications.requestPermissionsAsync();
       finalStatus = req.status;
     }
+
+    await ensureBackgroundSyncWatchersActive(session);
+
     if (finalStatus !== 'granted') return false;
 
-    const pending = mobileSyncEngine
-      .getQueue()
-      .filter((q) => ['queued', 'uploading', 'waiting_wifi'].includes(q.status)).length;
+    await displayForegroundNotification(
+      {
+        eventTitle: session.event.title,
+        syncPaused: mobileSyncEngine.getSettings().syncPaused,
+        pendingCount: getPendingCountForEvent(session.event.id),
+      },
+      { force: true }
+    );
 
-    await displayForegroundNotification({
-      eventTitle: session.event.title,
-      syncPaused: mobileSyncEngine.getSettings().syncPaused,
-      pendingCount: pending,
-    });
+    if (!mobileSyncEngine.getSettings().syncPaused) {
+      runBackgroundSyncCycle(session).catch(() => {});
+    }
+
     return true;
   } catch (err) {
     console.warn('[EventSync Start]', err);
@@ -188,7 +452,35 @@ export async function startForegroundSync(session: GuestSession): Promise<boolea
   }
 }
 
+export async function toggleSyncPausedForSession(
+  session: GuestSession,
+  paused: boolean
+): Promise<boolean> {
+  await mobileSyncEngine.ensureInitialized();
+  const updated = await mobileSyncEngine.setSyncPaused(paused, session.event.id);
+  if (updated.syncPaused) {
+    pauseMediaWatchers();
+  } else {
+    await ensureBackgroundSyncWatchersActive(session);
+  }
+  await displayForegroundNotification(
+    {
+      eventTitle: session.event.title,
+      syncPaused: updated.syncPaused,
+      pendingCount: getPendingCountForEvent(session.event.id),
+    },
+    { force: true }
+  );
+  if (!updated.syncPaused) {
+    runBackgroundSyncCycle(session).catch(() => {});
+  }
+  return updated.syncPaused;
+}
+
 export async function stopForegroundSync(): Promise<void> {
+  detachAllWatchers();
+  notificationDispatcher.reset();
+  actionDedup.reset();
   await AsyncStorage.removeItem(ACTIVE_SESSION_KEY);
   try {
     await Notifications.dismissNotificationAsync(NOTIFICATION_ID);

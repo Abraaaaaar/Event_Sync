@@ -33,6 +33,7 @@ export interface SyncEngineConfig {
 
 export interface SyncEngine {
   init(): Promise<UploadQueueItem[]>;
+  ensureInitialized(): Promise<UploadQueueItem[]>;
   subscribe(listener: (queue: UploadQueueItem[], settings: GuestSyncSettings) => void): () => void;
   getQueue(eventId?: string | null): UploadQueueItem[];
   getSettings(): GuestSyncSettings;

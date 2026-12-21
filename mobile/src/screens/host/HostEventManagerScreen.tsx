@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -18,6 +18,12 @@ import {
 import QRCode from 'react-native-qrcode-svg';
 import { eventSyncApi } from '../../services/api';
 import { AlbumMediaScreen } from '../AlbumMediaScreen';
+import {
+  EventManagerHeader,
+  EventManagerSubSegment,
+  EventManagerTabBar,
+  GuestAlbumCard,
+} from '../../components/EventManagerChrome';
 import type {
   EndPreview,
   EventMemberRecord,
@@ -74,32 +80,56 @@ export function HostEventManagerScreen({
 
   const isArchived = event.status === 'archived';
   const isEnded = event.status === 'ended' || isArchived;
-  const phase = event.upload_phase || (event.status === 'active' ? 'open' : 'closed');
 
-  const refreshData = useCallback(async () => {
-    setRefreshing(true);
-    try {
-      const [albumRes, highlightRes, memberRes] = await Promise.all([
-        eventSyncApi.listEventAlbums(token, event.id),
-        eventSyncApi.listEventHighlights(token, event.id),
-        eventSyncApi.listEventMembers(token, event.id, 'all'),
-      ]);
-      setAlbums(albumRes.albums);
-      setHighlights(highlightRes.media);
-      setMembers(memberRes.members);
-      setEvent(albumRes.event);
-      onEventUpdated(albumRes.event);
-    } catch (err: any) {
-      Alert.alert('Refresh Error', err?.message || 'Could not refresh event data.');
-    } finally {
-      setRefreshing(false);
-    }
-  }, [token, event.id, onEventUpdated]);
+  // Store callback in a ref so parent re-renders NEVER recreate refreshData or re-trigger effects
+  const onEventUpdatedRef = useRef(onEventUpdated);
+  onEventUpdatedRef.current = onEventUpdated;
+  const refreshInFlightRef = useRef(false);
+  const isMountedRef = useRef(true);
 
   useEffect(() => {
-    refreshData();
-    const timer = setInterval(refreshData, 15000);
-    return () => clearInterval(timer);
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const refreshData = useCallback(
+    async ({ manual = false }: { manual?: boolean } = {}) => {
+      if (refreshInFlightRef.current) return;
+      refreshInFlightRef.current = true;
+      if (manual && isMountedRef.current) {
+        setRefreshing(true);
+      }
+      try {
+        const [albumRes, highlightRes, memberRes] = await Promise.all([
+          eventSyncApi.listEventAlbums(token, event.id),
+          eventSyncApi.listEventHighlights(token, event.id),
+          eventSyncApi.listEventMembers(token, event.id, 'all'),
+        ]);
+        if (!isMountedRef.current) return;
+        setAlbums(albumRes.albums);
+        setHighlights(highlightRes.media);
+        setMembers(memberRes.members);
+        setEvent(albumRes.event);
+        onEventUpdatedRef.current(albumRes.event);
+      } catch (err: any) {
+        if (manual && isMountedRef.current) {
+          Alert.alert('Refresh Error', err?.message || 'Could not refresh event data.');
+        }
+      } finally {
+        refreshInFlightRef.current = false;
+        if (isMountedRef.current) {
+          setRefreshing(false);
+        }
+      }
+    },
+    [token, event.id]
+  );
+
+  // Initial load only; subsequent refreshes happen on explicit pull-to-refresh or mutations
+  useEffect(() => {
+    refreshData({ manual: false });
   }, [refreshData]);
 
   // --- Settings actions ---
@@ -341,122 +371,56 @@ export function HostEventManagerScreen({
   const usedMb = ((event.used_storage_bytes || 0) / (1024 * 1024)).toFixed(1);
   const quotaMb = ((event.max_storage_bytes || 0) / (1024 * 1024)).toFixed(0);
 
-  const statusBadge =
-    isArchived
-      ? { label: 'ARCHIVED', bg: '#475569' }
-      : phase === 'flush'
-      ? { label: 'FINISHING UPLOADS', bg: '#D97706' }
-      : isEnded
-      ? { label: 'ENDED', bg: '#64748B' }
-      : { label: 'LIVE', bg: '#16A34A' };
-
   return (
     <View style={styles.container}>
-      {/* Event Manager Header */}
-      <View style={styles.header}>
-        <View style={{ flex: 1 }}>
-          <View style={styles.titleRow}>
-            <Text style={styles.title} numberOfLines={1}>
-              {event.title}
-            </Text>
-            <View style={[styles.statusPill, { backgroundColor: statusBadge.bg }]}>
-              <Text style={styles.statusPillText}>{statusBadge.label}</Text>
-            </View>
-          </View>
-          <Text style={styles.meta}>
-            {albums.length} albums • {activeCount} active • {usedMb} / {quotaMb} MB
-          </Text>
-        </View>
-        <TouchableOpacity style={styles.qrChip} onPress={() => setTab('invite')}>
-          <Text style={styles.qrChipText}>{event.invite_code}</Text>
-        </TouchableOpacity>
-      </View>
+      <EventManagerHeader
+        event={event}
+        subtitle={`${albums.length} albums • ${activeCount} active • ${usedMb} / ${quotaMb} MB`}
+        rightChipLabel={event.invite_code}
+        onPressRightChip={() => setTab('invite')}
+      />
 
-      {/* Event Manager Tabs: Gallery | Members | Invite | Settings */}
-      <View style={styles.tabBar}>
-        {(
-          [
-            ['gallery', 'Gallery'],
-            ['members', `Members (${members.length})`],
-            ['invite', 'Invite'],
-            ['settings', 'Settings'],
-          ] as [ManagerTab, string][]
-        ).map(([key, label]) => (
-          <TouchableOpacity
-            key={key}
-            style={[styles.tabBtn, tab === key && styles.tabBtnActive]}
-            onPress={() => setTab(key)}
-          >
-            <Text style={[styles.tabText, tab === key && styles.tabTextActive]}>{label}</Text>
-          </TouchableOpacity>
-        ))}
-      </View>
+      <EventManagerTabBar
+        tabs={[
+          { key: 'gallery', label: 'Gallery' },
+          { key: 'members', label: `Members (${members.length})` },
+          { key: 'invite', label: 'Invite' },
+          { key: 'settings', label: 'Settings' },
+        ]}
+        activeTab={tab}
+        onSelect={setTab}
+      />
 
       {/* TAB 1: GALLERY (Albums | Highlights) */}
       {tab === 'gallery' && (
         <View style={{ flex: 1 }}>
-          <View style={styles.subSegment}>
-            <TouchableOpacity
-              style={[styles.subBtn, gallerySub === 'albums' && styles.subBtnActive]}
-              onPress={() => setGallerySub('albums')}
-            >
-              <Text style={[styles.subText, gallerySub === 'albums' && styles.subTextActive]}>
-                Guest Albums ({albums.length})
-              </Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={[styles.subBtn, gallerySub === 'highlights' && styles.subBtnActive]}
-              onPress={() => setGallerySub('highlights')}
-            >
-              <Text style={[styles.subText, gallerySub === 'highlights' && styles.subTextActive]}>
-                ★ Highlights ({highlights.length})
-              </Text>
-            </TouchableOpacity>
-          </View>
+          <EventManagerSubSegment
+            options={[
+              { key: 'albums', label: `Guest Albums (${albums.length})` },
+              { key: 'highlights', label: `★ Highlights (${highlights.length})` },
+            ]}
+            activeKey={gallerySub}
+            onSelect={setGallerySub}
+          />
 
           {gallerySub === 'albums' ? (
             <FlatList
               data={albums}
               keyExtractor={(a) => a.id}
               contentContainerStyle={{ padding: 14 }}
-              refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refreshData} />}
+              refreshControl={
+                <RefreshControl refreshing={refreshing} onRefresh={() => refreshData({ manual: true })} />
+              }
               ListEmptyComponent={
                 <Text style={styles.empty}>No guests have joined yet. Open the Invite tab to share the QR code.</Text>
               }
               renderItem={({ item }) => (
-                <TouchableOpacity
-                  style={styles.albumCard}
+                <GuestAlbumCard
+                  album={item}
+                  role="host"
+                  isEnded={isEnded}
                   onPress={() => setOpenAlbum({ id: item.id, title: `${item.display_label}'s Album` })}
-                >
-                  {item.cover_thumbnail_url ? (
-                    <Image source={{ uri: item.cover_thumbnail_url }} style={styles.albumCover} />
-                  ) : (
-                    <View style={[styles.albumCover, { backgroundColor: item.avatar_color || '#2563EB' }]}>
-                      <Text style={styles.initials}>
-                        {item.display_label.slice(0, 2).toUpperCase()}
-                      </Text>
-                    </View>
-                  )}
-                  <View style={{ flex: 1, marginLeft: 12 }}>
-                    <View style={styles.nameRow}>
-                      <Text style={styles.albumName} numberOfLines={1}>
-                        {item.display_label}
-                      </Text>
-                      {item.member_status === 'left' && <Text style={styles.chipLeft}>LEFT</Text>}
-                      {item.member_status === 'banned' && <Text style={styles.chipBanned}>BANNED</Text>}
-                      {item.uploads_muted && item.member_status === 'active' && (
-                        <Text style={styles.chipMuted}>MUTED</Text>
-                      )}
-                    </View>
-                    <Text style={styles.albumMeta}>
-                      {item.media_count || 0} photos • {((item.total_bytes || 0) / (1024 * 1024)).toFixed(1)} MB
-                    </Text>
-                    {(item.pending_queue_count || 0) > 0 && !isEnded && (
-                      <Text style={styles.pendingNote}>{item.pending_queue_count} waiting on phone</Text>
-                    )}
-                  </View>
-                  <Text style={styles.chevron}>›</Text>
-                </TouchableOpacity>
+                />
               )}
             />
           ) : (
@@ -466,7 +430,9 @@ export function HostEventManagerScreen({
               numColumns={2}
               contentContainerStyle={{ padding: 14 }}
               columnWrapperStyle={{ gap: 10, marginBottom: 10 }}
-              refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refreshData} />}
+              refreshControl={
+                <RefreshControl refreshing={refreshing} onRefresh={() => refreshData({ manual: true })} />
+              }
               ListEmptyComponent={
                 <Text style={styles.empty}>
                   Nothing featured yet. Open a guest&apos;s album and tap &quot;Add to Highlights&quot;.
@@ -535,7 +501,9 @@ export function HostEventManagerScreen({
             data={filteredMembers}
             keyExtractor={(m) => m.id}
             contentContainerStyle={{ padding: 14 }}
-            refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refreshData} />}
+            refreshControl={
+              <RefreshControl refreshing={refreshing} onRefresh={() => refreshData({ manual: true })} />
+            }
             ListEmptyComponent={<Text style={styles.empty}>No members match this filter.</Text>}
             renderItem={({ item }) => (
               <TouchableOpacity style={styles.memberRow} onPress={() => setSelectedMember(item)}>

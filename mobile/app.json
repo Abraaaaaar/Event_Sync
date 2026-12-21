@@ -10,8 +10,8 @@
       "supportsTablet": true,
       "bundleIdentifier": "com.eventsync.app",
       "infoPlist": {
-        "NSCameraUsageDescription": "EventSync uses the camera to scan event QR codes and capture photos/videos directly into the event.",
-        "NSPhotoLibraryUsageDescription": "EventSync accesses photos captured strictly inside the active event time window so they can sync automatically."
+        "NSCameraUsageDescription": "EventSync uses the camera solely to scan event QR invite codes.",
+        "NSPhotoLibraryUsageDescription": "EventSync reads photos and videos captured strictly inside the active event time window so they sync automatically."
       }
     },
     "android": {
@@ -26,28 +26,24 @@
         "FOREGROUND_SERVICE_DATA_SYNC",
         "WAKE_LOCK",
         "android.permission.CAMERA",
-        "android.permission.RECORD_AUDIO",
         "android.permission.READ_EXTERNAL_STORAGE",
-        "android.permission.WRITE_EXTERNAL_STORAGE",
         "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
         "android.permission.ACCESS_MEDIA_LOCATION",
         "android.permission.READ_MEDIA_IMAGES",
-        "android.permission.READ_MEDIA_VIDEO",
-        "android.permission.READ_MEDIA_AUDIO"
+        "android.permission.READ_MEDIA_VIDEO"
       ]
     },
     "plugins": [
       [
         "expo-camera",
         {
-          "cameraPermission": "Allow EventSync to scan QR codes and capture event photos and videos."
+          "cameraPermission": "Allow EventSync to scan event QR invite codes."
         }
       ],
       [
         "expo-media-library",
         {
-          "photosPermission": "Allow EventSync to read event-window photos for background upload.",
-          "savePhotosPermission": "Allow EventSync to save in-app captures to your library.",
+          "photosPermission": "Allow EventSync to read event-window photos and videos for background sync.",
           "isAccessMediaLocationEnabled": true
         }
       ],

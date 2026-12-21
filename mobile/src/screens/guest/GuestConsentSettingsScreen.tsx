@@ -11,6 +11,7 @@ import {
   ActivityIndicator,
 } from 'react-native';
 import { mobileSyncEngine } from '../../services/mediaWatcher';
+import { toggleSyncPausedForSession } from '../../services/foregroundSyncService';
 import { executeGuestLeave } from '../../services/sessionLifecycle';
 import type { GuestSession, GuestSyncSettings, UploadQueueItem } from '../../types';
 
@@ -37,8 +38,7 @@ export function GuestConsentSettingsScreen({ session, isOnboarding = false, onCo
 
   async function toggleSetting<K extends keyof GuestSyncSettings>(key: K, value: GuestSyncSettings[K]) {
     if (key === 'syncPaused') {
-      const updated = await mobileSyncEngine.setSyncPaused(Boolean(value), session.event.id);
-      setSettings(updated);
+      await toggleSyncPausedForSession(session, Boolean(value));
       return;
     }
     const updated = await mobileSyncEngine.updateSettings({ [key]: value });
@@ -121,7 +121,7 @@ export function GuestConsentSettingsScreen({ session, isOnboarding = false, onCo
       </View>
 
       <TouchableOpacity style={styles.continueBtn} onPress={onContinue}>
-        <Text style={styles.continueText}>{isOnboarding ? 'Agree & Start Capturing' : 'Back to Event'}</Text>
+        <Text style={styles.continueText}>{isOnboarding ? 'Agree & Open Event Manager' : 'Back to Event Manager'}</Text>
       </TouchableOpacity>
 
       {!isOnboarding && (

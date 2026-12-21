@@ -343,4 +343,28 @@ describe('Mobile Resilient Upload Queue & Sync Engine', () => {
     assert.equal(revokedCode, 'MEMBER_BANNED');
     assert.equal(engine.isEventHalted(activeEvent.id), true);
   });
+
+  it('keeps live state intact on ensureInitialized() and closes all pause intervals on resume', async () => {
+    const storage = createMemoryStorage();
+    let clock = Date.parse('2026-12-19T14:00:00.000Z');
+    const engine = createSyncEngine({
+      storage,
+      hashFile: async (uri) => crypto.createHash('sha256').update(uri).digest('hex'),
+      requestPresign: async () => ({ duplicate: false, mediaId: 'm-1', uploadUrl: 'https://r2.test/put' }),
+      uploadBinary: async () => {},
+      confirmUpload: async () => ({}),
+      getNetworkState: async () => ({ isConnected: true, isWifi: true }),
+      nowFn: () => clock,
+    });
+
+    await engine.ensureInitialized();
+    await engine.setSyncPaused(true, activeEvent.id);
+    assert.equal(engine.getSettings().syncPaused, true);
+
+    clock += 5000;
+    await engine.ensureInitialized();
+    await engine.setSyncPaused(false, activeEvent.id);
+    assert.equal(engine.getSettings().syncPaused, false);
+    assert.equal(engine.getPauseIntervals().every((p) => p.endMs !== null), true);
+  });
 });

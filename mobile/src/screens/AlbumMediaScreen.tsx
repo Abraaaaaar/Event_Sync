@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -20,7 +20,8 @@ interface Props {
   title: string;
   mode: 'host' | 'guest_own' | 'guest_other';
   isArchived?: boolean;
-  onBack: () => void;
+  embedded?: boolean;
+  onBack?: () => void;
   onGalleryRestricted?: () => void;
 }
 
@@ -31,6 +32,7 @@ export function AlbumMediaScreen({
   title,
   mode,
   isArchived = false,
+  embedded = false,
   onBack,
   onGalleryRestricted,
 }: Props) {
@@ -38,29 +40,49 @@ export function AlbumMediaScreen({
   const [refreshing, setRefreshing] = useState(false);
   const [selectedItem, setSelectedItem] = useState<MediaAsset | null>(null);
 
-  const loadMedia = useCallback(async () => {
-    setRefreshing(true);
-    try {
-      if (mode === 'guest_own') {
-        const res = await eventSyncApi.getMyAlbum(token);
-        setMedia(res.media);
-      } else if (albumId) {
-        const res = await eventSyncApi.listAlbumMedia(token, eventId, albumId);
-        setMedia(res.media);
-      }
-    } catch (err: any) {
-      if (err instanceof ApiError && err.code === 'GALLERY_RESTRICTED') {
-        onGalleryRestricted?.();
-        return;
-      }
-      Alert.alert('Load Error', err?.message || 'Could not load album media.');
-    } finally {
-      setRefreshing(false);
-    }
-  }, [token, eventId, albumId, mode, onGalleryRestricted]);
+  const onGalleryRestrictedRef = useRef(onGalleryRestricted);
+  onGalleryRestrictedRef.current = onGalleryRestricted;
+  const inFlightRef = useRef(false);
+  const isMountedRef = useRef(true);
 
   useEffect(() => {
-    loadMedia();
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const loadMedia = useCallback(
+    async (showSpinner = false) => {
+      if (inFlightRef.current) return;
+      inFlightRef.current = true;
+      if (showSpinner && isMountedRef.current) setRefreshing(true);
+      try {
+        if (mode === 'guest_own') {
+          const res = await eventSyncApi.getMyAlbum(token);
+          if (isMountedRef.current) setMedia(res.media);
+        } else if (albumId) {
+          const res = await eventSyncApi.listAlbumMedia(token, eventId, albumId);
+          if (isMountedRef.current) setMedia(res.media);
+        }
+      } catch (err: any) {
+        if (err instanceof ApiError && err.code === 'GALLERY_RESTRICTED') {
+          onGalleryRestrictedRef.current?.();
+          return;
+        }
+        if (showSpinner && isMountedRef.current) {
+          Alert.alert('Load Error', err?.message || 'Could not load album media.');
+        }
+      } finally {
+        inFlightRef.current = false;
+        if (isMountedRef.current) setRefreshing(false);
+      }
+    },
+    [token, eventId, albumId, mode]
+  );
+
+  useEffect(() => {
+    loadMedia(false);
   }, [loadMedia]);
 
   async function handleToggleFeature(item: MediaAsset) {
@@ -118,24 +140,28 @@ export function AlbumMediaScreen({
 
   return (
     <View style={styles.container}>
-      <View style={styles.header}>
-        <TouchableOpacity onPress={onBack} style={styles.backBtn}>
-          <Text style={styles.backText}>← Back</Text>
-        </TouchableOpacity>
-        <View style={{ flex: 1 }}>
-          <Text style={styles.title} numberOfLines={1}>
-            {title}
-          </Text>
-          <Text style={styles.sub}>{media.length} item(s)</Text>
+      {!embedded && (
+        <View style={styles.header}>
+          {onBack ? (
+            <TouchableOpacity onPress={onBack} style={styles.backBtn}>
+              <Text style={styles.backText}>← Back</Text>
+            </TouchableOpacity>
+          ) : null}
+          <View style={{ flex: 1 }}>
+            <Text style={styles.title} numberOfLines={1}>
+              {title}
+            </Text>
+            <Text style={styles.sub}>{media.length} item(s)</Text>
+          </View>
         </View>
-      </View>
+      )}
 
       <FlatList
         data={media}
         keyExtractor={(item) => item.id}
         numColumns={3}
         columnWrapperStyle={styles.gridRow}
-        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={loadMedia} />}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => loadMedia(true)} />}
         ListEmptyComponent={<Text style={styles.empty}>No media in this album yet.</Text>}
         renderItem={({ item }) => {
           const isHidden = item.moderation_status === 'hidden';

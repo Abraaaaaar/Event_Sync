@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   View,
   Text,
@@ -28,8 +28,7 @@ type Route =
   | 'host_manager'
   | 'guest_join'
   | 'guest_consent'
-  | 'guest_home'
-  | 'guest_settings';
+  | 'guest_home';
 
 interface PersistedState {
   route: Route;
@@ -54,19 +53,22 @@ export function AppNavigator() {
     let active = true;
     (async () => {
       try {
-        await mobileSyncEngine.init();
+        await mobileSyncEngine.ensureInitialized();
         flushPendingLeaves().catch(() => {});
         const raw = await AsyncStorage.getItem(APP_STATE_KEY);
         if (raw && active) {
-          const saved = JSON.parse(raw) as Partial<PersistedState>;
+          const saved = JSON.parse(raw) as Partial<Omit<PersistedState, 'route'>> & { route?: string };
           if (saved.hostSession) setHostSession(saved.hostSession);
           if (saved.hostEvent) setHostEvent(saved.hostEvent);
           if (saved.qrPayload) setQrPayload(saved.qrPayload);
           if (saved.webFallbackUrl) setWebFallbackUrl(saved.webFallbackUrl);
           if (saved.guestSession) setGuestSession(saved.guestSession);
 
-          if ((saved.route === 'guest_home' || saved.route === 'guest_settings') && saved.guestSession) {
-            setRoute(saved.route);
+          if (
+            (saved.route === 'guest_home' || saved.route === 'guest_settings' || saved.route === 'guest_capture') &&
+            saved.guestSession
+          ) {
+            setRoute('guest_home');
           } else if (saved.route === 'guest_consent' && saved.guestSession) {
             setRoute('guest_consent');
           } else if (saved.route === 'host_manager' && saved.hostSession && saved.hostEvent) {
@@ -108,8 +110,42 @@ export function AppNavigator() {
     return () => setSessionRevokedHandler(null);
   }, []);
 
+  // Stable memoized callbacks prevent child useEffect refresh loops
+  const handleHostEventUpdated = useCallback(
+    (updatedEvent: EventRecord, qr?: { qrPayload: string; webFallbackUrl: string }) => {
+      setHostEvent(updatedEvent);
+      if (qr) {
+        setQrPayload(qr.qrPayload);
+        setWebFallbackUrl(qr.webFallbackUrl);
+      }
+    },
+    []
+  );
+
+  const handleGuestSessionUpdated = useCallback((next: GuestSession) => {
+    setGuestSession(next);
+  }, []);
+
+  const handleGuestLeft = useCallback(() => {
+    setGuestSession(null);
+    setRoute('role_select');
+  }, []);
+
+  const handleGuestRevoked = useCallback(async (msg: string) => {
+    setGuestSession((curr) => {
+      if (curr?.event.id) {
+        teardownRevokedSession(curr.event.id).catch(() => {});
+      }
+      return null;
+    });
+    setRoute('role_select');
+    Alert.alert('Session Ended', msg || "You're no longer in this event.");
+  }, []);
+
   function renderHeader() {
     if (route === 'role_select') return null;
+    const headerTitle =
+      route === 'host_manager' || route === 'guest_home' ? 'Event Manager' : 'EventSync';
     return (
       <View style={styles.topBar}>
         <TouchableOpacity
@@ -119,9 +155,7 @@ export function AppNavigator() {
         >
           <Text style={styles.backText}>← Home</Text>
         </TouchableOpacity>
-        <Text style={styles.brand}>
-          {route === 'host_manager' ? 'Event Manager' : 'EventSync'}
-        </Text>
+        <Text style={styles.brand}>{headerTitle}</Text>
         <View style={{ width: 64 }} />
       </View>
     );
@@ -143,7 +177,7 @@ export function AppNavigator() {
         <View style={styles.home}>
           <Text style={styles.logo}>EventSync</Text>
           <Text style={styles.tagline}>
-            Full-resolution event photos & videos synced automatically—into isolated guest albums.
+            Full-resolution event photos & videos synced automatically from your device camera into isolated guest albums.
           </Text>
 
           {hostSession && hostEvent && (
@@ -162,7 +196,7 @@ export function AppNavigator() {
             >
               <Text style={styles.btnTitle}>Open Event Manager ({hostEvent.invite_code})</Text>
               <Text style={styles.btnSub}>
-                &quot;{hostEvent.title}&quot; • Gallery, Members, Invite & Settings (long-press to clear)
+                &quot;{hostEvent.title}&quot; • Host • Gallery, Members, Invite & Settings
               </Text>
             </TouchableOpacity>
           )}
@@ -173,9 +207,11 @@ export function AppNavigator() {
               onPress={() => setRoute('guest_home')}
             >
               <Text style={styles.btnTitle}>
-                Active Guest: {guestSession.participant.display_name} ({guestSession.event.invite_code})
+                Open Event Manager ({guestSession.event.invite_code})
               </Text>
-              <Text style={styles.btnSub}>Return to camera, My Album, queue & settings</Text>
+              <Text style={styles.btnSub}>
+                Guest: {guestSession.participant.display_name} • Gallery, Queue & Settings
+              </Text>
             </TouchableOpacity>
           )}
 
@@ -186,7 +222,7 @@ export function AppNavigator() {
 
           <TouchableOpacity style={styles.guestBtn} onPress={() => setRoute('guest_join')}>
             <Text style={styles.btnTitle}>I&apos;m a Guest</Text>
-            <Text style={styles.btnSub}>Scan QR or enter invite code to auto-sync event captures</Text>
+            <Text style={styles.btnSub}>Scan QR or enter invite code to auto-sync device camera captures</Text>
           </TouchableOpacity>
         </View>
       )}
@@ -211,13 +247,7 @@ export function AppNavigator() {
           qrPayload={qrPayload}
           webFallbackUrl={webFallbackUrl}
           initialTab={managerInitialTab}
-          onEventUpdated={(updatedEvent, qr) => {
-            setHostEvent(updatedEvent);
-            if (qr) {
-              setQrPayload(qr.qrPayload);
-              setWebFallbackUrl(qr.webFallbackUrl);
-            }
-          }}
+          onEventUpdated={handleHostEventUpdated}
         />
       )}
 
@@ -235,36 +265,16 @@ export function AppNavigator() {
           session={guestSession}
           isOnboarding
           onContinue={() => setRoute('guest_home')}
-          onLeftEvent={() => {
-            setGuestSession(null);
-            setRoute('role_select');
-          }}
+          onLeftEvent={handleGuestLeft}
         />
       )}
 
       {route === 'guest_home' && guestSession && (
         <GuestEventHomeScreen
           session={guestSession}
-          onSessionUpdated={(next) => setGuestSession(next)}
-          onOpenSettings={() => setRoute('guest_settings')}
-          onSessionRevoked={async (msg) => {
-            await teardownRevokedSession(guestSession.event.id);
-            setGuestSession(null);
-            setRoute('role_select');
-            Alert.alert('Session Ended', msg || "You're no longer in this event.");
-          }}
-        />
-      )}
-
-      {route === 'guest_settings' && guestSession && (
-        <GuestConsentSettingsScreen
-          session={guestSession}
-          isOnboarding={false}
-          onContinue={() => setRoute('guest_home')}
-          onLeftEvent={() => {
-            setGuestSession(null);
-            setRoute('role_select');
-          }}
+          onSessionUpdated={handleGuestSessionUpdated}
+          onLeftEvent={handleGuestLeft}
+          onSessionRevoked={handleGuestRevoked}
         />
       )}
     </SafeAreaView>

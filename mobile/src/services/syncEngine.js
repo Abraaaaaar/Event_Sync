@@ -88,6 +88,7 @@ export function createSyncEngine({
   let pauseIntervals = [];
   let haltedEventIds = new Set();
   let listeners = new Set();
+  let initialized = false;
   let processing = false;
   let activeAbortFn = null;
   let activeEventId = null;
@@ -119,13 +120,21 @@ export function createSyncEngine({
 
   function applyPauseState(nextPaused, eventId = null) {
     const now = nowFn();
-    const openInterval = pauseIntervals.find((p) => p.endMs == null && (!eventId || !p.eventId || p.eventId === eventId));
-    if (nextPaused && !openInterval) {
-      pauseIntervals.push({ eventId: eventId || null, startMs: now, endMs: null });
-    } else if (!nextPaused && openInterval) {
-      openInterval.endMs = now;
+    if (nextPaused) {
+      const openInterval = pauseIntervals.find(
+        (p) => p.endMs == null && (!eventId || !p.eventId || p.eventId === eventId)
+      );
+      if (!openInterval) {
+        pauseIntervals.push({ eventId: eventId || null, startMs: now, endMs: null });
+      }
+    } else {
+      for (const p of pauseIntervals) {
+        if (p.endMs == null && (!eventId || !p.eventId || p.eventId === eventId)) {
+          p.endMs = now;
+        }
+      }
     }
-    settings.syncPaused = Boolean(nextPaused);
+    settings.syncPaused = pauseIntervals.some((p) => p.endMs == null);
   }
 
   return {
@@ -147,8 +156,14 @@ export function createSyncEngine({
           item.progress = 0;
         }
       }
+      initialized = true;
       await persist();
       return this.getQueue();
+    },
+
+    async ensureInitialized() {
+      if (initialized) return this.getQueue();
+      return this.init();
     },
 
     subscribe(listener) {
