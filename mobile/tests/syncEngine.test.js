@@ -237,4 +237,110 @@ describe('Mobile Resilient Upload Queue & Sync Engine', () => {
     assert.equal(wifiRun.completed, 1);
     assert.equal(engine.getQueue()[0].status, 'completed');
   });
+
+  it('halts events on leave, aborts active upload, blocks new enqueue, and purges event data', async () => {
+    const storage = createMemoryStorage();
+    let aborted = false;
+    const engine = createSyncEngine({
+      storage,
+      hashFile: async (uri) => crypto.createHash('sha256').update(uri).digest('hex'),
+      requestPresign: async () => ({ duplicate: false, mediaId: 'm-abort', uploadUrl: 'https://r2.test/put' }),
+      uploadBinary: async ({ registerAbort }) => {
+        await new Promise((resolve, reject) => {
+          registerAbort(() => {
+            aborted = true;
+            reject(new Error('Aborted'));
+          });
+          setTimeout(resolve, 200);
+        });
+      },
+      confirmUpload: async () => ({}),
+      getNetworkState: async () => ({ isConnected: true, isWifi: true }),
+    });
+    await engine.init();
+
+    await engine.enqueueMedia({
+      event: activeEvent,
+      localUri: 'file:///cache/eventsync_1.jpg',
+      filename: 'eventsync_1.jpg',
+      mimeType: 'image/jpeg',
+      sizeBytes: 1000,
+      capturedAt: '2026-12-19T14:00:00.000Z',
+    });
+
+    const runPromise = engine.processQueue({ token: 'guest-jwt' });
+    await new Promise((r) => setTimeout(r, 20));
+    await engine.haltEvent(activeEvent.id);
+    await runPromise;
+
+    assert.equal(aborted, true);
+    assert.equal(engine.isEventHalted(activeEvent.id), true);
+    assert.equal(engine.getQueue()[0].status, 'cancelled');
+
+    const blocked = await engine.enqueueMedia({
+      event: activeEvent,
+      localUri: 'file:///cache/eventsync_2.jpg',
+      filename: 'eventsync_2.jpg',
+      mimeType: 'image/jpeg',
+      sizeBytes: 1000,
+      capturedAt: '2026-12-19T14:05:00.000Z',
+    });
+    assert.equal(blocked.enqueued, false);
+    assert.equal(blocked.reason, 'EVENT_HALTED');
+
+    const uris = await engine.purgeEventData(activeEvent.id);
+    assert.deepEqual(uris, ['file:///cache/eventsync_1.jpg']);
+    assert.equal(engine.getQueue().length, 0);
+  });
+
+  it('moves terminal error codes straight to rejected and triggers onSessionRevoked on SESSION_REVOKED', async () => {
+    const storage = createMemoryStorage();
+    let revokedCode = null;
+    let mode = 'ended';
+
+    const engine = createSyncEngine({
+      storage,
+      hashFile: async (uri) => crypto.createHash('sha256').update(uri).digest('hex'),
+      requestPresign: async () => {
+        if (mode === 'ended') {
+          throw Object.assign(new Error('Event ended'), { code: 'EVENT_ENDED' });
+        }
+        throw Object.assign(new Error('Banned'), { code: 'MEMBER_BANNED' });
+      },
+      uploadBinary: async () => {},
+      confirmUpload: async () => ({}),
+      onSessionRevoked: async (_eventId, code) => {
+        revokedCode = code;
+      },
+      getNetworkState: async () => ({ isConnected: true, isWifi: true }),
+    });
+    await engine.init();
+
+    await engine.enqueueMedia({
+      event: activeEvent,
+      localUri: 'file:///late.jpg',
+      filename: 'late.jpg',
+      mimeType: 'image/jpeg',
+      sizeBytes: 500,
+      capturedAt: '2026-12-19T14:00:00.000Z',
+    });
+
+    const res1 = await engine.processQueue({ token: 'guest-jwt' });
+    assert.equal(res1.rejected, 1);
+    assert.equal(engine.getQueue()[0].status, 'rejected');
+    assert.equal(engine.getQueue()[0].attempts, 0);
+
+    mode = 'banned';
+    await engine.enqueueMedia({
+      event: activeEvent,
+      localUri: 'file:///banned.jpg',
+      filename: 'banned.jpg',
+      mimeType: 'image/jpeg',
+      sizeBytes: 500,
+      capturedAt: '2026-12-19T14:05:00.000Z',
+    });
+    await engine.processQueue({ token: 'guest-jwt' });
+    assert.equal(revokedCode, 'MEMBER_BANNED');
+    assert.equal(engine.isEventHalted(activeEvent.id), true);
+  });
 });

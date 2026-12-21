@@ -44,29 +44,27 @@ export async function handleNotificationAction(actionId?: string) {
   const session = await loadActiveSession();
 
   if (actionId === ACTION_PAUSE_SYNC) {
-    await mobileSyncEngine.setSyncPaused(true);
-    if (session) {
-      await displayForegroundNotification({
-        eventTitle: session.event.title,
-        syncPaused: true,
-        pendingCount: mobileSyncEngine
-          .getQueue()
-          .filter((q) => ['queued', 'uploading', 'waiting_wifi'].includes(q.status)).length,
-      });
-    }
+    if (!session || mobileSyncEngine.isEventHalted(session.event.id)) return;
+    await mobileSyncEngine.setSyncPaused(true, session.event.id);
+    await displayForegroundNotification({
+      eventTitle: session.event.title,
+      syncPaused: true,
+      pendingCount: mobileSyncEngine
+        .getQueue(session.event.id)
+        .filter((q) => ['queued', 'uploading', 'waiting_wifi'].includes(q.status)).length,
+    });
   } else if (actionId === ACTION_RESUME_SYNC) {
-    await mobileSyncEngine.setSyncPaused(false);
-    if (session) {
-      await scanEventWindowMedia(session.event).catch(() => {});
-      await mobileSyncEngine.processQueue({ token: session.token }).catch(() => {});
-      await displayForegroundNotification({
-        eventTitle: session.event.title,
-        syncPaused: false,
-        pendingCount: mobileSyncEngine
-          .getQueue()
-          .filter((q) => ['queued', 'uploading', 'waiting_wifi'].includes(q.status)).length,
-      });
-    }
+    if (!session || mobileSyncEngine.isEventHalted(session.event.id)) return;
+    await mobileSyncEngine.setSyncPaused(false, session.event.id);
+    await scanEventWindowMedia(session.event, session.member?.capture_floor_at).catch(() => {});
+    await mobileSyncEngine.processQueue({ token: session.token, eventId: session.event.id }).catch(() => {});
+    await displayForegroundNotification({
+      eventTitle: session.event.title,
+      syncPaused: false,
+      pendingCount: mobileSyncEngine
+        .getQueue(session.event.id)
+        .filter((q) => ['queued', 'uploading', 'waiting_wifi'].includes(q.status)).length,
+    });
   } else if (actionId === ACTION_STOP_SYNC) {
     await stopForegroundSync();
   }

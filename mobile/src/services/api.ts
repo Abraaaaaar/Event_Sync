@@ -1,6 +1,27 @@
-import type { EventRecord, GuestSession, HostSession, MediaAsset } from '../types';
+import type {
+  EndPreview,
+  EventMemberRecord,
+  EventRecord,
+  GuestAlbumSummary,
+  GuestSession,
+  HostSession,
+  MediaAsset,
+  UploadPhase,
+} from '../types';
 
 const DEFAULT_API_URL = process.env.EXPO_PUBLIC_API_URL || 'http://localhost:4000';
+
+export class ApiError extends Error {
+  status: number;
+  code: string;
+
+  constructor(message: string, status: number, code = 'REQUEST_ERROR') {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
 
 async function apiRequest<T>(
   path: string,
@@ -22,7 +43,11 @@ async function apiRequest<T>(
 
   const payload = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(payload.error || `Request failed (${res.status})`);
+    throw new ApiError(
+      payload.error || `Request failed (${res.status})`,
+      res.status,
+      payload.code || 'REQUEST_ERROR'
+    );
   }
   return payload as T;
 }
@@ -37,8 +62,23 @@ export const eventSyncApi = {
 
   createEvent(
     token: string,
-    input: { title: string; description?: string; startsAt: string; endsAt: string; maxStorageBytes?: number }
-  ): Promise<{ event: EventRecord; inviteCode: string; qrPayload: string; webFallbackUrl: string }> {
+    input: {
+      title: string;
+      description?: string;
+      startsAt: string;
+      endsAt: string;
+      maxStorageBytes?: number;
+      allowGuestViewMainGallery: boolean;
+      uploadFlushMinutes?: number;
+      allowGuestWithdrawOnLeave?: boolean;
+    }
+  ): Promise<{
+    event: EventRecord;
+    uploadPhase: UploadPhase;
+    inviteCode: string;
+    qrPayload: string;
+    webFallbackUrl: string;
+  }> {
     return apiRequest('/events', {
       method: 'POST',
       token,
@@ -46,11 +86,59 @@ export const eventSyncApi = {
     });
   },
 
-  joinEvent(inviteCode: string, displayName: string): Promise<GuestSession> {
+  joinEvent(inviteCode: string, displayName: string, deviceInstallId: string): Promise<GuestSession> {
     const cleanCode = inviteCode.replace(/^eventsync:\/\/join\//i, '').trim().toUpperCase();
     return apiRequest(`/events/${encodeURIComponent(cleanCode)}/join`, {
       method: 'POST',
-      body: { displayName: displayName.trim() || 'Guest' },
+      body: { displayName: displayName.trim() || 'Guest', deviceInstallId },
+    });
+  },
+
+  getMe(token: string): Promise<{
+    member: EventMemberRecord;
+    guestAlbum: GuestAlbumSummary | null;
+    event: EventRecord;
+  }> {
+    return apiRequest('/me', { method: 'GET', token });
+  },
+
+  sendHeartbeat(
+    token: string,
+    pendingQueueCount: number
+  ): Promise<{
+    uploadPhase: UploadPhase;
+    effectiveEnd: string;
+    uploadFlushDeadline: string;
+    allowGuestViewMainGallery: boolean;
+    allowGuestWithdrawOnLeave: boolean;
+    uploadsMuted: boolean;
+  }> {
+    return apiRequest('/me/heartbeat', {
+      method: 'POST',
+      token,
+      body: { pendingQueueCount },
+    });
+  },
+
+  getMyAlbum(token: string): Promise<{ guestAlbum: GuestAlbumSummary | null; count: number; media: MediaAsset[] }> {
+    return apiRequest('/me/album', { method: 'GET', token });
+  },
+
+  leaveEvent(
+    token: string,
+    eventId: string,
+    uploadRetention: 'keep' | 'withdraw' = 'keep'
+  ): Promise<{
+    memberStatus: string;
+    alreadyLeft: boolean;
+    cancelledAssetCount: number;
+    withdrawnAssetCount: number;
+    retainedAssetCount: number;
+  }> {
+    return apiRequest(`/events/${encodeURIComponent(eventId)}/leave`, {
+      method: 'POST',
+      token,
+      body: { uploadRetention },
     });
   },
 
@@ -67,6 +155,7 @@ export const eventSyncApi = {
   ): Promise<{
     duplicate: boolean;
     mediaId: string;
+    guestAlbumId?: string;
     uploadUrl?: string;
     headers?: Record<string, string>;
   }> {
@@ -88,11 +177,55 @@ export const eventSyncApi = {
     });
   },
 
-  listEventMedia(token: string, eventId: string): Promise<{ event: EventRecord; count: number; media: MediaAsset[] }> {
-    return apiRequest(`/events/${encodeURIComponent(eventId)}/media`, {
-      method: 'GET',
-      token,
-    });
+  // --- Main Gallery (Albums + Highlights) ---
+  listEventAlbums(
+    token: string,
+    eventId: string
+  ): Promise<{ event: EventRecord; count: number; albums: GuestAlbumSummary[] }> {
+    return apiRequest(`/events/${encodeURIComponent(eventId)}/albums`, { method: 'GET', token });
+  },
+
+  listAlbumMedia(
+    token: string,
+    eventId: string,
+    albumId: string
+  ): Promise<{ album: GuestAlbumSummary; count: number; media: MediaAsset[] }> {
+    return apiRequest(
+      `/events/${encodeURIComponent(eventId)}/albums/${encodeURIComponent(albumId)}/media`,
+      { method: 'GET', token }
+    );
+  },
+
+  listEventHighlights(
+    token: string,
+    eventId: string
+  ): Promise<{ event: EventRecord; count: number; media: MediaAsset[] }> {
+    return apiRequest(`/events/${encodeURIComponent(eventId)}/highlights`, { method: 'GET', token });
+  },
+
+  // --- Host Moderation, Settings & Lifecycle ---
+  setMediaFeatured(
+    token: string,
+    eventId: string,
+    mediaId: string,
+    featured: boolean
+  ): Promise<{ asset: MediaAsset; featured: boolean }> {
+    return apiRequest(
+      `/events/${encodeURIComponent(eventId)}/media/${encodeURIComponent(mediaId)}/feature`,
+      { method: featured ? 'PUT' : 'DELETE', token }
+    );
+  },
+
+  setMediaModeration(
+    token: string,
+    eventId: string,
+    mediaId: string,
+    moderationStatus: 'approved' | 'hidden'
+  ): Promise<{ asset: MediaAsset }> {
+    return apiRequest(
+      `/events/${encodeURIComponent(eventId)}/media/${encodeURIComponent(mediaId)}/moderation`,
+      { method: 'PATCH', token, body: { moderationStatus } }
+    );
   },
 
   deleteEventMedia(token: string, eventId: string, mediaId: string): Promise<{ deleted: boolean; mediaId: string }> {
@@ -102,12 +235,133 @@ export const eventSyncApi = {
     });
   },
 
-  exportEventZip(
+  updateEventSettings(
+    token: string,
+    eventId: string,
+    patch: {
+      allowGuestViewMainGallery?: boolean;
+      allowGuestWithdrawOnLeave?: boolean;
+      joinsLocked?: boolean;
+      uploadFlushMinutes?: number;
+    }
+  ): Promise<{ event: EventRecord }> {
+    return apiRequest(`/events/${encodeURIComponent(eventId)}/settings`, {
+      method: 'PATCH',
+      token,
+      body: patch,
+    });
+  },
+
+  rotateInviteCode(
     token: string,
     eventId: string
-  ): Promise<{ status: string; fileCount: number; zipSizeBytes?: number; downloadUrl?: string }> {
+  ): Promise<{ event: EventRecord; inviteCode: string; qrPayload: string; webFallbackUrl: string }> {
+    return apiRequest(`/events/${encodeURIComponent(eventId)}/invite/rotate`, {
+      method: 'POST',
+      token,
+    });
+  },
+
+  getEndPreview(token: string, eventId: string): Promise<EndPreview> {
+    return apiRequest(`/events/${encodeURIComponent(eventId)}/end-preview`, { method: 'GET', token });
+  },
+
+  endEvent(
+    token: string,
+    eventId: string,
+    mode: 'flush' | 'hard' = 'flush'
+  ): Promise<{ event: EventRecord; uploadPhase: UploadPhase; alreadyEnded: boolean }> {
+    return apiRequest(`/events/${encodeURIComponent(eventId)}/end`, {
+      method: 'POST',
+      token,
+      body: { mode },
+    });
+  },
+
+  archiveEvent(
+    token: string,
+    eventId: string
+  ): Promise<{ event: EventRecord; alreadyArchived: boolean }> {
+    return apiRequest(`/events/${encodeURIComponent(eventId)}/archive`, {
+      method: 'POST',
+      token,
+    });
+  },
+
+  // --- Event Manager: Members ---
+  listEventMembers(
+    token: string,
+    eventId: string,
+    status: 'all' | 'active' | 'left' | 'banned' = 'all'
+  ): Promise<{ event: EventRecord; count: number; members: EventMemberRecord[] }> {
+    return apiRequest(
+      `/events/${encodeURIComponent(eventId)}/members?status=${encodeURIComponent(status)}`,
+      { method: 'GET', token }
+    );
+  },
+
+  banMember(
+    token: string,
+    eventId: string,
+    memberId: string,
+    options: { mediaAction?: 'keep' | 'hide' | 'delete'; reason?: string } = {}
+  ): Promise<{ member: EventMemberRecord; deletedMediaCount: number }> {
+    return apiRequest(
+      `/events/${encodeURIComponent(eventId)}/members/${encodeURIComponent(memberId)}/ban`,
+      { method: 'POST', token, body: options }
+    );
+  },
+
+  unbanMember(
+    token: string,
+    eventId: string,
+    memberId: string
+  ): Promise<{ member: EventMemberRecord }> {
+    return apiRequest(
+      `/events/${encodeURIComponent(eventId)}/members/${encodeURIComponent(memberId)}/unban`,
+      { method: 'POST', token }
+    );
+  },
+
+  removeMember(
+    token: string,
+    eventId: string,
+    memberId: string,
+    options: { mediaAction?: 'keep' | 'hide' | 'delete' } = {}
+  ): Promise<{ member: EventMemberRecord; deletedMediaCount: number }> {
+    return apiRequest(
+      `/events/${encodeURIComponent(eventId)}/members/${encodeURIComponent(memberId)}/remove`,
+      { method: 'POST', token, body: options }
+    );
+  },
+
+  muteMemberUploads(
+    token: string,
+    eventId: string,
+    memberId: string,
+    uploadsMuted: boolean
+  ): Promise<{ member: EventMemberRecord }> {
+    return apiRequest(
+      `/events/${encodeURIComponent(eventId)}/members/${encodeURIComponent(memberId)}/mute`,
+      { method: 'PATCH', token, body: { uploadsMuted } }
+    );
+  },
+
+  exportEventZip(
+    token: string,
+    eventId: string,
+    options: { scope?: 'all' | 'highlights' | 'album'; albumId?: string } = {}
+  ): Promise<{ status: string; scope?: string; fileCount: number; zipSizeBytes?: number; downloadUrl?: string }> {
     return apiRequest(`/events/${encodeURIComponent(eventId)}/export`, {
       method: 'POST',
+      token,
+      body: options,
+    });
+  },
+
+  listEventMedia(token: string, eventId: string): Promise<{ event: EventRecord; count: number; media: MediaAsset[] }> {
+    return apiRequest(`/events/${encodeURIComponent(eventId)}/media`, {
+      method: 'GET',
       token,
     });
   },

@@ -5,7 +5,7 @@ import type { GuestSession, GuestSyncSettings, UploadQueueItem } from '../../typ
 
 interface Props {
   session: GuestSession;
-  onBackToCapture: () => void;
+  onBackToCapture?: () => void;
 }
 
 const STATUS_COLORS: Record<string, string> = {
@@ -16,7 +16,11 @@ const STATUS_COLORS: Record<string, string> = {
   waiting_wifi: '#D97706',
   failed: '#DC2626',
   excluded: '#94A3B8',
+  rejected: '#475569',
+  cancelled: '#94A3B8',
 };
+
+const TERMINAL_STATUSES = new Set(['completed', 'duplicate', 'excluded', 'rejected', 'cancelled']);
 
 export function GuestUploadQueueScreen({ session, onBackToCapture }: Props) {
   const [queue, setQueue] = useState<UploadQueueItem[]>([]);
@@ -24,19 +28,19 @@ export function GuestUploadQueueScreen({ session, onBackToCapture }: Props) {
 
   useEffect(() => {
     return mobileSyncEngine.subscribe((q, s) => {
-      setQueue(q);
+      setQueue(q.filter((item) => item.eventId === session.event.id));
       setSettings(s);
     });
-  }, []);
+  }, [session.event.id]);
 
   async function handleSyncNow() {
-    await mobileSyncEngine.processQueue({ token: session.token });
+    await mobileSyncEngine.processQueue({ token: session.token, eventId: session.event.id });
   }
 
   async function handleTogglePause() {
-    const next = await mobileSyncEngine.updateSettings({ syncPaused: !settings.syncPaused });
+    const next = await mobileSyncEngine.setSyncPaused(!settings.syncPaused, session.event.id);
     if (!next.syncPaused) {
-      mobileSyncEngine.processQueue({ token: session.token });
+      mobileSyncEngine.processQueue({ token: session.token, eventId: session.event.id });
     }
   }
 
@@ -58,56 +62,61 @@ export function GuestUploadQueueScreen({ session, onBackToCapture }: Props) {
         <TouchableOpacity style={styles.pillBtn} onPress={handleTogglePause}>
           <Text style={styles.pillText}>{settings.syncPaused ? 'Resume Sync' : 'Pause Sync'}</Text>
         </TouchableOpacity>
-        <TouchableOpacity style={styles.pillBtn} onPress={onBackToCapture}>
-          <Text style={styles.pillText}>Back to Camera</Text>
-        </TouchableOpacity>
+        {onBackToCapture && (
+          <TouchableOpacity style={styles.pillBtn} onPress={onBackToCapture}>
+            <Text style={styles.pillText}>Back to Camera</Text>
+          </TouchableOpacity>
+        )}
       </View>
 
       <FlatList
         data={queue}
         keyExtractor={(item) => item.id}
         ListEmptyComponent={<Text style={styles.empty}>No media queued yet.</Text>}
-        renderItem={({ item }) => (
-          <View style={styles.itemCard}>
-            <View style={styles.itemTop}>
-              <Text style={styles.filename} numberOfLines={1}>
-                {item.filename}
-              </Text>
-              <Text style={[styles.statusBadge, { color: STATUS_COLORS[item.status] || '#334155' }]}>
-                {item.status.toUpperCase()}
-              </Text>
-            </View>
-
-            <View style={styles.progressTrack}>
-              <View style={[styles.progressFill, { width: `${Math.round(item.progress * 100)}%` }]} />
-            </View>
-
-            <View style={styles.itemMeta}>
-              <Text style={styles.metaText}>
-                {(item.sizeBytes / (1024 * 1024)).toFixed(2)} MB • Attempts: {item.attempts}
-              </Text>
-              <View style={styles.itemActions}>
-                {(item.status === 'failed' || item.status === 'waiting_wifi') && (
-                  <TouchableOpacity
-                    onPress={async () => {
-                      await mobileSyncEngine.retryItem(item.id);
-                      mobileSyncEngine.processQueue({ token: session.token });
-                    }}
-                  >
-                    <Text style={styles.retryLink}>Retry</Text>
-                  </TouchableOpacity>
-                )}
-                {item.status !== 'completed' && item.status !== 'excluded' && (
-                  <TouchableOpacity onPress={() => mobileSyncEngine.excludeItem(item.id)}>
-                    <Text style={styles.excludeLink}>Exclude</Text>
-                  </TouchableOpacity>
-                )}
+        renderItem={({ item }) => {
+          const isTerminal = TERMINAL_STATUSES.has(item.status);
+          return (
+            <View style={styles.itemCard}>
+              <View style={styles.itemTop}>
+                <Text style={styles.filename} numberOfLines={1}>
+                  {item.filename}
+                </Text>
+                <Text style={[styles.statusBadge, { color: STATUS_COLORS[item.status] || '#334155' }]}>
+                  {item.status.toUpperCase()}
+                </Text>
               </View>
-            </View>
 
-            {item.lastError ? <Text style={styles.errorText}>{item.lastError}</Text> : null}
-          </View>
-        )}
+              <View style={styles.progressTrack}>
+                <View style={[styles.progressFill, { width: `${Math.round(item.progress * 100)}%` }]} />
+              </View>
+
+              <View style={styles.itemMeta}>
+                <Text style={styles.metaText}>
+                  {(item.sizeBytes / (1024 * 1024)).toFixed(2)} MB • Attempts: {item.attempts}
+                </Text>
+                <View style={styles.itemActions}>
+                  {(item.status === 'failed' || item.status === 'waiting_wifi') && (
+                    <TouchableOpacity
+                      onPress={async () => {
+                        await mobileSyncEngine.retryItem(item.id);
+                        mobileSyncEngine.processQueue({ token: session.token, eventId: session.event.id });
+                      }}
+                    >
+                      <Text style={styles.retryLink}>Retry</Text>
+                    </TouchableOpacity>
+                  )}
+                  {!isTerminal && (
+                    <TouchableOpacity onPress={() => mobileSyncEngine.excludeItem(item.id)}>
+                      <Text style={styles.excludeLink}>Exclude</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+              </View>
+
+              {item.lastError ? <Text style={styles.errorText}>{item.lastError}</Text> : null}
+            </View>
+          );
+        }}
       />
     </View>
   );

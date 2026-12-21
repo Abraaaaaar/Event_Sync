@@ -1,41 +1,66 @@
 /**
- * EventSync Resilient Upload & Sync Engine (Phase 5 + Option 2 Pause Intervals)
- *
- * Features:
- * - Persistent local queue (AsyncStorage in React Native, pluggable store for tests)
- * - Persistent pause intervals: photos captured in the stock phone camera while
- *   Sync is Paused (via notification toggle or in-app) are permanently skipped
- * - SHA-256 duplicate-file hashing (prevents re-uploads across retries & re-scans)
- * - Strict event time-window filtering (privacy guard)
- * - Wi-Fi-only gating for large videos (configurable threshold)
- * - Automatic retry with exponential backoff + jitter & progress tracking
+ * EventSync Resilient Upload & Sync Engine (v2: Lifecycle, Halting, Terminal Error Codes & Per-Event Cleanup)
  */
 
 const QUEUE_STORAGE_KEY = 'eventsync.upload_queue.v1';
 const HASH_CACHE_KEY = 'eventsync.uploaded_hashes.v1';
 const PAUSE_INTERVALS_KEY = 'eventsync.pause_intervals.v1';
+const HALTED_EVENTS_KEY = 'eventsync.halted_events.v1';
 
-export function computeBackoffMs(attempt, baseDelayMs = 1000, maxDelayMs = 60000, jitterRatio = 0.2, randomFn = Math.random) {
+export const SESSION_REVOKED_CODES = new Set([
+  'SESSION_REVOKED',
+  'MEMBERSHIP_REVOKED',
+  'MEMBER_BANNED',
+  'EVENT_ARCHIVED',
+]);
+
+export const TERMINAL_ITEM_CODES = new Set([
+  'EVENT_ENDED',
+  'CAPTURED_AFTER_EVENT_END',
+  'CAPTURED_BEFORE_REJOIN',
+  'BEFORE_EVENT_WINDOW',
+  'AFTER_EVENT_WINDOW',
+  'MEMBER_UPLOAD_MUTED',
+  'EVENT_QUOTA_EXCEEDED',
+  'UNSUPPORTED_MEDIA_TYPE',
+  'FILE_TOO_LARGE',
+]);
+
+export function computeBackoffMs(
+  attempt,
+  baseDelayMs = 1000,
+  maxDelayMs = 60000,
+  jitterRatio = 0.2,
+  randomFn = Math.random
+) {
   const expDelay = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, Math.max(0, attempt - 1)));
   const jitter = expDelay * jitterRatio * randomFn();
   return Math.round(expDelay + jitter);
 }
 
-export function isWithinEventWindow(capturedAtIso, event, graceMinutes = 15) {
+export function isWithinEventWindow(capturedAtIso, event, graceMinutes = 15, captureFloorIso = null) {
   if (!event) return false;
   const capturedMs = Date.parse(capturedAtIso);
   const startMs = Date.parse(event.starts_at);
-  const endMs = Date.parse(event.ends_at) + graceMinutes * 60 * 1000;
+  const effEndIso = event.effective_end || event.ended_at || event.ends_at;
+  const endMs = Date.parse(effEndIso) + graceMinutes * 60 * 1000;
   if (Number.isNaN(capturedMs) || Number.isNaN(startMs) || Number.isNaN(endMs)) {
     return false;
+  }
+  if (captureFloorIso) {
+    const floorMs = Date.parse(captureFloorIso);
+    if (!Number.isNaN(floorMs) && capturedMs < floorMs) {
+      return false;
+    }
   }
   return capturedMs >= startMs && capturedMs <= endMs;
 }
 
-export function isCapturedDuringPause(capturedAtIso, pauseIntervals = [], nowMs = Date.now()) {
+export function isCapturedDuringPause(capturedAtIso, pauseIntervals = [], nowMs = Date.now(), eventId = null) {
   const capturedMs = Date.parse(capturedAtIso);
   if (Number.isNaN(capturedMs)) return false;
   return pauseIntervals.some((interval) => {
+    if (eventId && interval.eventId && interval.eventId !== eventId) return false;
     const start = Number(interval.startMs);
     const end = interval.endMs == null ? nowMs : Number(interval.endMs);
     return capturedMs >= start && capturedMs <= end;
@@ -49,6 +74,8 @@ export function createSyncEngine({
   uploadBinary,
   confirmUpload,
   getNetworkState,
+  onUploadConfirmed = null,
+  onSessionRevoked = null,
   nowFn = () => Date.now(),
   randomFn = Math.random,
   maxAttempts = 5,
@@ -59,8 +86,11 @@ export function createSyncEngine({
   let queue = [];
   let uploadedHashes = new Set();
   let pauseIntervals = [];
+  let haltedEventIds = new Set();
   let listeners = new Set();
   let processing = false;
+  let activeAbortFn = null;
+  let activeEventId = null;
   let settings = {
     syncPaused: false,
     wifiOnlyLargeVideos: true,
@@ -72,6 +102,7 @@ export function createSyncEngine({
     await storage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(queue));
     await storage.setItem(HASH_CACHE_KEY, JSON.stringify(Array.from(uploadedHashes)));
     await storage.setItem(PAUSE_INTERVALS_KEY, JSON.stringify(pauseIntervals));
+    await storage.setItem(HALTED_EVENTS_KEY, JSON.stringify(Array.from(haltedEventIds)));
     emit();
   }
 
@@ -86,11 +117,11 @@ export function createSyncEngine({
     }
   }
 
-  function applyPauseState(nextPaused) {
+  function applyPauseState(nextPaused, eventId = null) {
     const now = nowFn();
-    const openInterval = pauseIntervals.find((p) => p.endMs == null);
+    const openInterval = pauseIntervals.find((p) => p.endMs == null && (!eventId || !p.eventId || p.eventId === eventId));
     if (nextPaused && !openInterval) {
-      pauseIntervals.push({ startMs: now, endMs: null });
+      pauseIntervals.push({ eventId: eventId || null, startMs: now, endMs: null });
     } else if (!nextPaused && openInterval) {
       openInterval.endMs = now;
     }
@@ -102,17 +133,17 @@ export function createSyncEngine({
       const rawQueue = await storage.getItem(QUEUE_STORAGE_KEY);
       const rawHashes = await storage.getItem(HASH_CACHE_KEY);
       const rawPauses = await storage.getItem(PAUSE_INTERVALS_KEY);
+      const rawHalted = await storage.getItem(HALTED_EVENTS_KEY);
       queue = rawQueue ? JSON.parse(rawQueue) : [];
       uploadedHashes = new Set(rawHashes ? JSON.parse(rawHashes) : []);
       pauseIntervals = rawPauses ? JSON.parse(rawPauses) : [];
+      haltedEventIds = new Set(rawHalted ? JSON.parse(rawHalted) : []);
 
-      // Restore paused state if an open pause interval exists
       settings.syncPaused = pauseIntervals.some((p) => p.endMs == null);
 
-      // Recover any items that were mid-flight when the app was killed by the OS
       for (const item of queue) {
         if (item.status === 'uploading' || item.status === 'hashing') {
-          item.status = 'queued';
+          item.status = haltedEventIds.has(item.eventId) ? 'cancelled' : 'queued';
           item.progress = 0;
         }
       }
@@ -126,8 +157,9 @@ export function createSyncEngine({
       return () => listeners.delete(listener);
     },
 
-    getQueue() {
-      return queue.map((item) => ({ ...item }));
+    getQueue(eventId = null) {
+      const filtered = eventId ? queue.filter((item) => item.eventId === eventId) : queue;
+      return filtered.map((item) => ({ ...item }));
     },
 
     getSettings() {
@@ -138,8 +170,62 @@ export function createSyncEngine({
       return pauseIntervals.map((p) => ({ ...p }));
     },
 
-    async setSyncPaused(paused) {
-      applyPauseState(Boolean(paused));
+    isEventHalted(eventId) {
+      return haltedEventIds.has(eventId);
+    },
+
+    async unhaltEvent(eventId) {
+      if (haltedEventIds.has(eventId)) {
+        haltedEventIds.delete(eventId);
+        await persist();
+      }
+    },
+
+    /**
+     * Immediately halts all queueing and in-flight uploads for an event (used on Leave/Ban/Revoke).
+     */
+    async haltEvent(eventId) {
+      haltedEventIds.add(eventId);
+      if (activeEventId === eventId && typeof activeAbortFn === 'function') {
+        try {
+          await activeAbortFn();
+        } catch {
+          // ignore cancel errors
+        }
+      }
+      for (const item of queue) {
+        if (
+          item.eventId === eventId &&
+          ['queued', 'hashing', 'uploading', 'waiting_wifi', 'failed'].includes(item.status)
+        ) {
+          item.status = 'cancelled';
+          item.progress = 0;
+          item.nextRetryAt = null;
+          item.lastError = 'Cancelled: you left the event';
+        }
+      }
+      await persist();
+    },
+
+    /**
+     * Clears all queue items, hash cache entries, and pause intervals for a specific event.
+     * Returns the localUris of cleared items so the caller can delete temporary cache copies.
+     */
+    async purgeEventData(eventId) {
+      const removedUris = queue.filter((q) => q.eventId === eventId).map((q) => q.localUri);
+      queue = queue.filter((q) => q.eventId !== eventId);
+      const prefix = `${eventId}:`;
+      for (const key of Array.from(uploadedHashes)) {
+        if (key.startsWith(prefix)) uploadedHashes.delete(key);
+      }
+      pauseIntervals = pauseIntervals.filter((p) => p.eventId !== eventId);
+      settings.syncPaused = pauseIntervals.some((p) => p.endMs == null);
+      await persist();
+      return removedUris;
+    },
+
+    async setSyncPaused(paused, eventId = null) {
+      applyPauseState(Boolean(paused), eventId);
       await persist();
       return { ...settings };
     },
@@ -154,21 +240,21 @@ export function createSyncEngine({
       return { ...settings };
     },
 
-    /**
-     * Enqueues a captured photo or video after validating event window,
-     * pause intervals (from notification/in-app toggle), and SHA-256 deduplication.
-     */
-    async enqueueMedia({ event, localUri, filename, mimeType, sizeBytes, capturedAt }) {
-      if (!isWithinEventWindow(capturedAt, event)) {
+    async enqueueMedia({ event, localUri, filename, mimeType, sizeBytes, capturedAt, captureFloorAt = null }) {
+      if (haltedEventIds.has(event.id)) {
+        return { enqueued: false, reason: 'EVENT_HALTED' };
+      }
+
+      if (!isWithinEventWindow(capturedAt, event, 2, captureFloorAt)) {
         return { enqueued: false, reason: 'OUTSIDE_EVENT_WINDOW' };
       }
 
-      if (isCapturedDuringPause(capturedAt, pauseIntervals, nowFn())) {
+      if (isCapturedDuringPause(capturedAt, pauseIntervals, nowFn(), event.id)) {
         return { enqueued: false, reason: 'CAPTURED_WHILE_PAUSED' };
       }
 
       const existingUri = queue.find(
-        (q) => q.eventId === event.id && q.localUri === localUri && q.status !== 'excluded'
+        (q) => q.eventId === event.id && q.localUri === localUri && q.status !== 'excluded' && q.status !== 'cancelled'
       );
       if (existingUri) {
         return { enqueued: false, reason: 'ALREADY_IN_QUEUE', item: existingUri };
@@ -178,7 +264,13 @@ export function createSyncEngine({
       const dedupeKey = `${event.id}:${sha256Hash}`;
       if (
         uploadedHashes.has(dedupeKey) ||
-        queue.some((q) => q.eventId === event.id && q.sha256Hash === sha256Hash && q.status !== 'excluded')
+        queue.some(
+          (q) =>
+            q.eventId === event.id &&
+            q.sha256Hash === sha256Hash &&
+            q.status !== 'excluded' &&
+            q.status !== 'cancelled'
+        )
       ) {
         return { enqueued: false, reason: 'DUPLICATE_HASH', sha256Hash };
       }
@@ -197,6 +289,7 @@ export function createSyncEngine({
         attempts: 0,
         nextRetryAt: null,
         lastError: null,
+        errorCode: null,
         createdAt: nowFn(),
       };
 
@@ -207,7 +300,7 @@ export function createSyncEngine({
 
     async excludeItem(itemId) {
       const item = queue.find((q) => q.id === itemId);
-      if (!item || item.status === 'completed') return false;
+      if (!item || ['completed', 'duplicate', 'rejected', 'cancelled'].includes(item.status)) return false;
       item.status = 'excluded';
       item.lastError = null;
       await persist();
@@ -216,18 +309,17 @@ export function createSyncEngine({
 
     async retryItem(itemId) {
       const item = queue.find((q) => q.id === itemId);
-      if (!item || item.status === 'completed' || item.status === 'excluded') return false;
+      if (!item || ['completed', 'duplicate', 'excluded', 'rejected', 'cancelled'].includes(item.status)) return false;
       item.status = 'queued';
+      item.attempts = 0;
       item.nextRetryAt = null;
       item.lastError = null;
+      item.errorCode = null;
       await persist();
       return true;
     },
 
-    /**
-     * Processes all eligible items in the persistent queue sequentially.
-     */
-    async processQueue({ token }) {
+    async processQueue({ token, eventId = null }) {
       if (processing || settings.syncPaused) {
         return { processed: 0, skippedReason: settings.syncPaused ? 'SYNC_PAUSED' : 'ALREADY_PROCESSING' };
       }
@@ -237,6 +329,7 @@ export function createSyncEngine({
       let completed = 0;
       let deferredWifi = 0;
       let failed = 0;
+      let rejected = 0;
 
       try {
         const network = await getNetworkState();
@@ -247,6 +340,8 @@ export function createSyncEngine({
         const now = nowFn();
         for (const item of queue) {
           if (settings.syncPaused) break;
+          if (eventId && item.eventId !== eventId) continue;
+          if (haltedEventIds.has(item.eventId)) continue;
           if (!['queued', 'waiting_wifi', 'failed'].includes(item.status)) continue;
           if (item.attempts >= maxAttempts) continue;
           if (item.nextRetryAt && item.nextRetryAt > now) continue;
@@ -267,6 +362,8 @@ export function createSyncEngine({
           item.status = 'uploading';
           item.progress = 0.05;
           item.lastError = null;
+          item.errorCode = null;
+          activeEventId = item.eventId;
           await persist();
 
           try {
@@ -279,6 +376,13 @@ export function createSyncEngine({
               capturedAt: item.capturedAt,
             });
 
+            if (haltedEventIds.has(item.eventId)) {
+              item.status = 'cancelled';
+              item.progress = 0;
+              await persist();
+              continue;
+            }
+
             if (presign.duplicate) {
               item.status = 'duplicate';
               item.mediaId = presign.mediaId;
@@ -286,6 +390,9 @@ export function createSyncEngine({
               uploadedHashes.add(`${item.eventId}:${item.sha256Hash}`);
               completed++;
               await persist();
+              if (typeof onUploadConfirmed === 'function') {
+                await onUploadConfirmed(item).catch(() => {});
+              }
               continue;
             }
 
@@ -299,7 +406,17 @@ export function createSyncEngine({
                 item.progress = Math.max(0.05, Math.min(0.95, ratio));
                 emit();
               },
+              registerAbort: (abortFn) => {
+                activeAbortFn = abortFn;
+              },
             });
+
+            if (haltedEventIds.has(item.eventId)) {
+              item.status = 'cancelled';
+              item.progress = 0;
+              await persist();
+              continue;
+            }
 
             await confirmUpload(token, { mediaId: presign.mediaId });
 
@@ -309,8 +426,46 @@ export function createSyncEngine({
             uploadedHashes.add(`${item.eventId}:${item.sha256Hash}`);
             completed++;
             await persist();
+            if (typeof onUploadConfirmed === 'function') {
+              await onUploadConfirmed(item).catch(() => {});
+            }
           } catch (err) {
+            const code = err?.code || null;
+
+            if (haltedEventIds.has(item.eventId)) {
+              item.status = 'cancelled';
+              item.progress = 0;
+              item.nextRetryAt = null;
+              await persist();
+              continue;
+            }
+
+            if (code && SESSION_REVOKED_CODES.has(code)) {
+              item.status = 'cancelled';
+              item.errorCode = code;
+              item.lastError = err?.message || 'Session revoked';
+              item.progress = 0;
+              haltedEventIds.add(item.eventId);
+              await persist();
+              if (typeof onSessionRevoked === 'function') {
+                await onSessionRevoked(item.eventId, code, err?.message).catch(() => {});
+              }
+              break;
+            }
+
+            if (code && TERMINAL_ITEM_CODES.has(code)) {
+              item.status = 'rejected';
+              item.errorCode = code;
+              item.lastError = err?.message || 'Rejected by event rules';
+              item.progress = 0;
+              item.nextRetryAt = null;
+              rejected++;
+              await persist();
+              continue;
+            }
+
             item.attempts += 1;
+            item.errorCode = code;
             item.lastError = err?.message || 'Upload failed';
             item.progress = 0;
 
@@ -324,10 +479,13 @@ export function createSyncEngine({
             }
             failed++;
             await persist();
+          } finally {
+            activeAbortFn = null;
+            activeEventId = null;
           }
         }
 
-        return { processed, completed, deferredWifi, failed };
+        return { processed, completed, deferredWifi, failed, rejected };
       } finally {
         processing = false;
       }

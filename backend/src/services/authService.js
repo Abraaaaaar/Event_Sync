@@ -70,12 +70,14 @@ export function createAuthService(secret) {
     signHostToken(host) {
       return signToken({ sub: host.id, email: host.email, role: 'host' }, 86400 * 14);
     },
-    signGuestToken(participant, event) {
+    signGuestToken(member, event, album = null) {
       return signToken(
         {
-          sub: participant.id,
+          sub: member.id,
           eventId: event.id,
-          displayName: participant.display_name,
+          albumId: album?.id || member.album_id || null,
+          displayName: member.display_name,
+          sv: Number(member.session_version || 1),
           role: 'guest',
         },
         86400 * 3

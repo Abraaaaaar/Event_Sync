@@ -33,16 +33,22 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
   const [lastDiag, setLastDiag] = useState<ScanDiagnostics | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
 
+  const phase = session.event.upload_phase || 'open';
+  const isClosed = phase === 'closed' || phase === 'archived';
+  const isFlush = phase === 'flush';
+  const isMuted = Boolean(session.member?.uploads_muted);
+  const canCapture = phase === 'open' && !isMuted;
+
   const pendingCount = queue.filter((q) => ['queued', 'uploading', 'waiting_wifi'].includes(q.status)).length;
   const completedCount = queue.filter((q) => q.status === 'completed' || q.status === 'duplicate').length;
 
   useEffect(() => {
     const unsub = mobileSyncEngine.subscribe((q, s) => {
-      setQueue(q);
+      setQueue(q.filter((item) => item.eventId === session.event.id));
       setSettings(s);
     });
     return unsub;
-  }, []);
+  }, [session.event.id]);
 
   useEffect(() => {
     let mounted = true;
@@ -52,38 +58,45 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
       })
       .catch(() => {});
 
-    startForegroundSync(session).then((started) => {
-      if (mounted) setFgServiceActive(started);
-    });
+    if (!isClosed) {
+      startForegroundSync(session).then((started) => {
+        if (mounted) setFgServiceActive(started);
+      });
+    }
 
     return () => {
       mounted = false;
     };
-  }, [session]);
+  }, [session, isClosed]);
 
   useEffect(() => {
-    if (!fgServiceActive) return;
+    if (!fgServiceActive || isClosed) return;
     displayForegroundNotification({
       eventTitle: session.event.title,
       syncPaused: settings.syncPaused,
       pendingCount,
     }).catch(() => {});
-  }, [fgServiceActive, session.event.title, settings.syncPaused, pendingCount]);
+  }, [fgServiceActive, isClosed, session.event.title, settings.syncPaused, pendingCount]);
 
   useEffect(() => {
-    if (!mediaPermGranted) return;
+    if (!mediaPermGranted || isClosed) return;
 
     const runSync = async () => {
-      if (settings.autoWatchCameraRoll && !settings.syncPaused) {
+      if (settings.autoWatchCameraRoll && !settings.syncPaused && !isMuted && (phase === 'open' || phase === 'flush')) {
         try {
-          const diag = await scanEventWindowMediaWithDiagnostics(session.event);
+          const diag = await scanEventWindowMediaWithDiagnostics(
+            session.event,
+            session.member?.capture_floor_at
+          );
           setLastDiag(diag);
           setScanError(diag.errors.length > 0 ? diag.errors[0] : null);
         } catch (err: any) {
           setScanError(err?.message || 'Camera roll scan failed');
         }
       }
-      await mobileSyncEngine.processQueue({ token: session.token });
+      if (!isMuted) {
+        await mobileSyncEngine.processQueue({ token: session.token, eventId: session.event.id });
+      }
     };
 
     runSync();
@@ -101,10 +114,10 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
       appSub.remove();
       clearInterval(interval);
     };
-  }, [session, mediaPermGranted, settings.autoWatchCameraRoll, settings.syncPaused]);
+  }, [session, mediaPermGranted, settings.autoWatchCameraRoll, settings.syncPaused, isClosed, isMuted, phase]);
 
   async function handleTakePhoto() {
-    if (!cameraRef.current || capturing) return;
+    if (!cameraRef.current || capturing || !canCapture) return;
     setCapturing(true);
     try {
       const photo = await cameraRef.current.takePictureAsync({ quality: 1 });
@@ -119,12 +132,13 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
         mimeType: 'image/jpeg',
         sizeBytes,
         capturedAt: new Date().toISOString(),
+        captureFloorAt: session.member?.capture_floor_at,
       });
 
       if (!res.enqueued) {
         Alert.alert('Not Queued', `Skipped (${res.reason}).`);
       } else {
-        mobileSyncEngine.processQueue({ token: session.token });
+        mobileSyncEngine.processQueue({ token: session.token, eventId: session.event.id });
       }
     } catch (err: any) {
       Alert.alert('Capture Error', err?.message || 'Could not capture photo.');
@@ -134,13 +148,17 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
   }
 
   async function handleManualScan() {
+    if (isClosed) {
+      Alert.alert('Event Ended', 'Uploads are closed for this event.');
+      return;
+    }
     try {
       const perm = await requestMediaLibraryAccess();
       setMediaPermGranted(perm.granted);
-      const diag = await scanEventWindowMediaWithDiagnostics(session.event);
+      const diag = await scanEventWindowMediaWithDiagnostics(session.event, session.member?.capture_floor_at);
       setLastDiag(diag);
       setScanError(diag.errors.length > 0 ? diag.errors[0] : null);
-      await mobileSyncEngine.processQueue({ token: session.token });
+      await mobileSyncEngine.processQueue({ token: session.token, eventId: session.event.id });
 
       const errLine = diag.errors.length > 0 ? `\nError: ${diag.errors[0]}` : '';
       const limitedHint =
@@ -159,46 +177,64 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
   }
 
   async function handleTogglePause() {
-    const updated = await mobileSyncEngine.setSyncPaused(!settings.syncPaused);
-    if (!updated.syncPaused) {
-      await scanEventWindowMediaWithDiagnostics(session.event).catch(() => {});
-      mobileSyncEngine.processQueue({ token: session.token });
+    const updated = await mobileSyncEngine.setSyncPaused(!settings.syncPaused, session.event.id);
+    if (!updated.syncPaused && !isClosed) {
+      await scanEventWindowMediaWithDiagnostics(session.event, session.member?.capture_floor_at).catch(() => {});
+      mobileSyncEngine.processQueue({ token: session.token, eventId: session.event.id });
     }
   }
 
+  const bannerSub = isClosed
+    ? `Event ended • ${completedCount} photo(s) synced`
+    : isFlush
+    ? `Event ended • finishing ${pendingCount} pending upload(s)`
+    : isMuted
+    ? 'Uploads paused by event host'
+    : settings.syncPaused
+    ? 'Sync Paused — normal camera shots skipped'
+    : `Auto-Sync ON • ${completedCount} uploaded, ${pendingCount} pending`;
+
   return (
     <View style={styles.container}>
-      <View style={styles.banner}>
+      <View style={[styles.banner, isFlush && styles.bannerFlush, isClosed && styles.bannerClosed]}>
         <View style={{ flex: 1 }}>
           <Text style={styles.eventTitle} numberOfLines={1}>
             {session.event.title}
           </Text>
-          <Text style={styles.statusText}>
-            {settings.syncPaused
-              ? 'Sync Paused — normal camera shots skipped'
-              : `Auto-Sync ON • ${completedCount} uploaded, ${pendingCount} pending`}
-          </Text>
+          <Text style={styles.statusText}>{bannerSub}</Text>
         </View>
-        <TouchableOpacity
-          style={[styles.pauseChip, settings.syncPaused && styles.pauseChipActive]}
-          onPress={handleTogglePause}
-        >
-          <Text style={styles.pauseChipText}>{settings.syncPaused ? 'Resume' : 'Pause Sync'}</Text>
-        </TouchableOpacity>
+        {!isClosed && (
+          <TouchableOpacity
+            style={[styles.pauseChip, settings.syncPaused && styles.pauseChipActive]}
+            onPress={handleTogglePause}
+          >
+            <Text style={styles.pauseChipText}>{settings.syncPaused ? 'Resume' : 'Pause'}</Text>
+          </TouchableOpacity>
+        )}
       </View>
 
       <View style={styles.shadeTip}>
         <Text style={styles.shadeTipText}>
-          {scanError
+          {isClosed
+            ? 'This event has ended. You can still view My Album (and Event Gallery if shared).'
+            : isMuted
+            ? 'The host has paused new uploads from your account. You can still browse albums.'
+            : scanError
             ? `Roll Warning: ${scanError}`
             : lastDiag
-            ? `Roll active (${lastDiag.permissionAccess}): scanned ${lastDiag.scanned}, ${lastDiag.inWindow} in window. Tap "Sync Roll" for full report.`
-            : 'Allow "All photos & videos" access so shots from your normal phone camera sync automatically.'}
+            ? `Roll active (${lastDiag.permissionAccess}): scanned ${lastDiag.scanned}, ${lastDiag.inWindow} in window.`
+            : 'Allow "All photos & videos" access so shots from your normal camera sync to your album.'}
         </Text>
       </View>
 
       <View style={styles.cameraBox}>
-        {permission?.granted ? (
+        {isClosed || isMuted ? (
+          <View style={styles.permissionFallback}>
+            <Text style={styles.permText}>
+              {isClosed ? 'Capture disabled — event has ended.' : 'Capture disabled — uploads muted by host.'}
+            </Text>
+          </View>
+        ) : permission?.granted ? (
           <CameraView
             key={`event-camera-${facing}`}
             ref={cameraRef}
@@ -223,7 +259,11 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
           <Text style={styles.sideBtnText}>Sync Roll</Text>
         </TouchableOpacity>
 
-        <TouchableOpacity style={styles.shutter} onPress={handleTakePhoto} disabled={capturing}>
+        <TouchableOpacity
+          style={[styles.shutter, !canCapture && { opacity: 0.35 }]}
+          onPress={handleTakePhoto}
+          disabled={capturing || !canCapture}
+        >
           <View style={styles.shutterInner} />
         </TouchableOpacity>
 
@@ -237,7 +277,7 @@ export function GuestCaptureScreen({ session, onOpenQueue, onOpenSettings }: Pro
           <Text style={styles.settingsLinkText}>Flip Camera ({facing})</Text>
         </TouchableOpacity>
         <TouchableOpacity onPress={onOpenSettings}>
-          <Text style={styles.settingsLinkText}>Privacy & Wi-Fi Settings</Text>
+          <Text style={styles.settingsLinkText}>Settings & Leave Event</Text>
         </TouchableOpacity>
       </View>
     </View>
@@ -253,8 +293,10 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     backgroundColor: '#1E293B',
   },
+  bannerFlush: { backgroundColor: '#78350F' },
+  bannerClosed: { backgroundColor: '#334155' },
   eventTitle: { color: '#FFFFFF', fontSize: 16, fontWeight: '700' },
-  statusText: { color: '#94A3B8', fontSize: 12, marginTop: 2 },
+  statusText: { color: '#CBD5E1', fontSize: 12, marginTop: 2 },
   pauseChip: { backgroundColor: '#334155', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8 },
   pauseChipActive: { backgroundColor: '#D97706' },
   pauseChipText: { color: '#FFFFFF', fontWeight: '700', fontSize: 12 },
@@ -269,21 +311,21 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-around',
-    paddingVertical: 14,
+    paddingVertical: 12,
     paddingHorizontal: 12,
   },
   shutter: {
-    width: 72,
-    height: 72,
-    borderRadius: 36,
+    width: 68,
+    height: 68,
+    borderRadius: 34,
     borderWidth: 4,
     borderColor: '#FFFFFF',
     alignItems: 'center',
     justifyContent: 'center',
   },
-  shutterInner: { width: 56, height: 56, borderRadius: 28, backgroundColor: '#FFFFFF' },
+  shutterInner: { width: 52, height: 52, borderRadius: 26, backgroundColor: '#FFFFFF' },
   sideBtn: { backgroundColor: '#1E293B', paddingHorizontal: 14, paddingVertical: 12, borderRadius: 10, minWidth: 94, alignItems: 'center' },
   sideBtnText: { color: '#F8FAFC', fontWeight: '700', fontSize: 13 },
-  footerLinks: { flexDirection: 'row', justifyContent: 'space-around', paddingBottom: 14 },
+  footerLinks: { flexDirection: 'row', justifyContent: 'space-around', paddingBottom: 10 },
   settingsLinkText: { color: '#94A3B8', fontSize: 12, textDecorationLine: 'underline' },
 });

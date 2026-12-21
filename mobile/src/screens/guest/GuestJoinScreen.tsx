@@ -10,6 +10,8 @@ import {
 } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { eventSyncApi } from '../../services/api';
+import { getOrCreateDeviceInstallId } from '../../services/sessionLifecycle';
+import { mobileSyncEngine } from '../../services/mediaWatcher';
 import type { GuestSession } from '../../types';
 
 interface Props {
@@ -17,7 +19,7 @@ interface Props {
 }
 
 export function GuestJoinScreen({ onJoined }: Props) {
-  const nameInputRef = useRef<TextInput | null>(null);
+  const nameInputRef = useRef<any>(null);
   const [displayName, setDisplayName] = useState('');
   const [inviteCode, setInviteCode] = useState('');
   const [qrScannedBanner, setQrScannedBanner] = useState(false);
@@ -33,7 +35,9 @@ export function GuestJoinScreen({ onJoined }: Props) {
     }
     setLoading(true);
     try {
-      const session = await eventSyncApi.joinEvent(clean, displayName.trim() || 'Guest');
+      const deviceInstallId = await getOrCreateDeviceInstallId();
+      const session = await eventSyncApi.joinEvent(clean, displayName.trim() || 'Guest', deviceInstallId);
+      await mobileSyncEngine.unhaltEvent(session.event.id);
       setScannerOpen(false);
       onJoined(session);
     } catch (err: any) {
@@ -69,8 +73,6 @@ export function GuestJoinScreen({ onJoined }: Props) {
             setInviteCode(extracted);
             setScannerOpen(false);
 
-            // If guest already entered their name, join immediately;
-            // otherwise prompt them to enter their name first so it doesn't default to "Guest".
             if (displayName.trim().length > 0) {
               submitJoin(extracted);
             } else {

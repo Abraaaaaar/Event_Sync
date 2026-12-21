@@ -42,17 +42,22 @@ EventSync removes manual upload friction while protecting guest privacy:
 ## Core User Flows
 
 ### Host Flow
-1. **Authenticate & Create Event:** Host signs in (Supabase Auth), sets event title, start/end time window, storage quota, and auto-expiry policy, and receives a unique invite code + QR payload.
-2. **Distribute Invite:** Host displays the QR code at the venue or shares the deep link via SMS/WhatsApp/printouts.
-3. **Monitor Live Gallery:** As guests capture media, thumbnails appear in the host's live gallery with contributor names, timestamps, and upload status.
-4. **Moderate Media:** Host removes blurry, duplicate, or off-topic items before sharing or downloading.
-5. **Bulk Export:** Host triggers `POST /events/:id/export` to package all approved originals into a single downloadable ZIP archive.
+1. **Create Event:** Set title, time window, storage quota, and two required privacy choices:
+   - **Guest gallery access** — *Private* (guests see only their own uploads) or *Shared* (guests can browse the **Event Gallery**: every guest's album plus your Highlights). There is no default; you must pick one, and you can change it any time.
+   - **After the event ends** — finish pending uploads for 0 / 15 / 30 minutes.
+   - Optional: **Let guests remove their photos when they leave** (off by default).
+2. **Open Event Manager:** Manage everything from one hub with four tabs:
+   - **Gallery:** Every guest automatically gets a dedicated album. Captures land **only** in that guest's album — never in a shared feed by default. Inside any album, *Add to Highlights*, *Hide from guests*, or *Delete*.
+   - **Members:** View all active, left, and banned guests with upload counts and live queue status. Jump to a guest's album, **Mute Uploads**, **Remove** (kick), **Ban** (blocks device from rejoining, with optional keep/hide/delete of their photos), or **Unban**.
+   - **Invite:** Display the QR code and 6-character invite code, share/copy the invite, **Lock new joins**, or **Regenerate Invite Code** if a code is leaked.
+   - **Settings:** Toggle guest Event Gallery access, export ZIPs (one folder per guest, or Highlights only), **End Event** (with upload grace period or hard cutoff), and **Archive Event**.
 
 ### Guest Flow
-1. **Instant Join:** Guest scans the event QR code or enters the 6-character invite code and an optional display name (no password).
-2. **Consent & Sync Settings:** Guest reviews the exact event time window, chooses **In-App Camera** or **Auto-Watch Camera Roll (window-filtered)**, confirms **Wi-Fi Only for Large Videos** (ON by default), and sees the persistent **Pause Sync** toggle.
-3. **Capture Naturally:** Guest shoots photos/videos during the event; eligible items are hashed locally and added to the persistent upload queue.
-4. **Track or Exclude:** Guest can inspect the Upload Queue screen to exclude any shot before upload, pause/resume sync, or manually retry failed items.
+1. **Join:** Scan the QR code or enter the invite code and your name (no password). Joining twice from the same phone never creates a duplicate profile.
+2. **Consent & Settings:** Review the event window, Wi-Fi-only videos, Pause Sync, and the host's gallery-access setting.
+3. **Capture Naturally:** Photos/videos taken inside the window sync automatically into **My Album**.
+4. **Browse:** View **My Album** at any time. If the host enabled sharing, also browse the **Event Gallery** (other guests' albums and Highlights).
+5. **Leave Event:** In Event Settings, tap **Leave Event**. Sync stops instantly, queued items are cancelled, and your access is revoked. Already-uploaded photos stay in the host's archive unless the host allows removal and you tick *Also remove my uploaded photos*. Rejoining requires scanning the QR code again; photos taken while away are never uploaded.
 
 ---
 
@@ -63,7 +68,7 @@ EventSync removes manual upload friction while protecting guest privacy:
 | **Onboarding** | Host auth + anonymous guest join via QR/invite code + scoped token | Universal Links / App Clips / Instant Apps + zero-install web uploader |
 | **Capture & Sync** | Time-windowed media watcher, in-app camera, persistent queue, SHA-256 dedupe, exponential backoff | Native iOS `BGProcessingTask` & Android `WorkManager` background daemon + tus resumable chunking for >100MB 4K clips |
 | **Storage & Media** | Direct-to-R2 AWS SigV4 presigned PUT URLs, MIME/size/quota enforcement, thumbnail metadata | Cloudflare Worker / sharp async thumbnail & HLS video transcoding pipeline |
-| **Host Tools** | Live gallery, delete/moderate media, 1-click ZIP export | AI blur/duplicate grouping, facial clustering, guest-facing shared highlight reel |
+| **Host Tools** | **Event Manager** hub (Gallery with per-guest albums & Highlights, Members list with Ban/Unban/Mute/Remove, Invite with QR/lock/rotate, Settings with gallery visibility toggle, End Event, Archive & per-album ZIP export) | AI blur/duplicate grouping, facial clustering, guest-facing highlight reel |
 | **Lifecycle & Billing** | Event expiry timestamps, per-event byte quotas | Stripe per-event storage tiers, cold archival to R2 Infrequent Access, automated deletion cron |
 
 ---
@@ -144,6 +149,14 @@ flowchart LR
 8. **Abuse, Unauthorized Access & Unwanted Content (Security & Moderation)**
    - *Why it is a challenge:* Anyone who intercepts a venue QR code could attempt to flood an event bucket with spam, oversized files, or inappropriate images.
    - *Easy way to overcome it:* Scope guest tokens strictly to a single event and active time window, enforce per-guest rate limits and file-type validation on presign, and give the host instant delete/hide moderation controls.
+
+9. **Event Lifecycle & Late Uploads (Consistency)**
+   - *Why it is a challenge:* Guests' phones hold offline queues, so uploads can arrive after the host considers the event over, or after a guest has left.
+   - *Easy way to overcome it:* A server-computed `uploadPhase` (`open → flush → closed → archived`) governs every presign/confirm. Captures taken before the end may flush during a host-chosen grace period; anything later is rejected with a terminal `EVENT_ENDED` code. Leaving or being banned bumps a per-member `session_version`, revoking tokens instantly and cancelling in-flight uploads.
+
+10. **Gallery Clutter & Guest Privacy (UX & Security)**
+    - *Why it is a challenge:* Dumping hundreds of raw captures from every guest into one shared feed is noisy and exposes guests' shots to each other.
+    - *Easy way to overcome it:* Each guest gets an isolated **Guest Album** (enforced by a composite foreign key), and the gallery is browsed album by album, never as one flat feed. Whether guests can see the **Event Gallery** (all albums + Highlights) is a single per-event host toggle (`allow_guest_view_main_gallery`) enforced by the API, a DB policy function, and the UI. Hidden items never reach other guests.
 
 ---
 

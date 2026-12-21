@@ -18,10 +18,32 @@ export interface ScanDiagnostics {
   permissionAccess: string;
 }
 
+type SessionRevokedHandler = (eventId: string, code: string, message?: string) => Promise<void> | void;
+let sessionRevokedListener: SessionRevokedHandler | null = null;
+
+export function setSessionRevokedHandler(handler: SessionRevokedHandler | null) {
+  sessionRevokedListener = handler;
+}
+
+/**
+ * Deletes a temporary eventsync_* file from FileSystem.cacheDirectory (post-upload & leave cleanup).
+ */
+export async function deleteTempCacheFile(localUri?: string | null): Promise<void> {
+  if (!localUri || !FileSystem.cacheDirectory) return;
+  if (!localUri.startsWith(FileSystem.cacheDirectory)) return;
+  const filename = localUri.slice(FileSystem.cacheDirectory.length);
+  if (!filename.startsWith('eventsync_')) return;
+  try {
+    await FileSystem.deleteAsync(localUri, { idempotent: true });
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
 /**
  * Ensures any Android MediaStore URI (content:// or Scoped-Storage file://)
  * is copied into the app's own readable cache directory so hashing & PUT upload
- * never fail with Scoped Storage EACCES on Android 11-15.
+ * never fail with Scoped Storage EACCES on Android 11-17.
  */
 async function ensureReadableCacheUri(
   preferredUri: string,
@@ -37,7 +59,6 @@ async function ensureReadableCacheUri(
     return dest;
   }
 
-  // If already inside our own app cache/document sandbox, use directly
   if (
     preferredUri.startsWith(FileSystem.cacheDirectory || '___') ||
     preferredUri.startsWith(FileSystem.documentDirectory || '___')
@@ -45,7 +66,6 @@ async function ensureReadableCacheUri(
     return preferredUri;
   }
 
-  // Try copying preferredUri first, then fallbackUri (e.g. content:// when file:// is blocked by Scoped Storage)
   try {
     await FileSystem.copyAsync({ from: preferredUri, to: dest });
     return dest;
@@ -59,8 +79,7 @@ async function ensureReadableCacheUri(
 }
 
 /**
- * Computes a fast, OOM-safe content hash using native streaming MD5 via expo-file-system
- * (never loads multi-megabyte 50MP photos or 4K videos into Hermes JS RAM as Base64).
+ * Computes a fast, OOM-safe content hash using native streaming MD5 via expo-file-system/legacy.
  */
 export async function hashLocalFile(localUri: string): Promise<string> {
   const info = await FileSystem.getInfoAsync(localUri, { md5: true });
@@ -71,7 +90,6 @@ export async function hashLocalFile(localUri: string): Promise<string> {
       `${info.md5}:${size}`
     );
   }
-  // Fallback for tiny files only
   const size = info.exists && 'size' in info ? Number(info.size || 0) : 0;
   return Crypto.digestStringAsync(
     Crypto.CryptoDigestAlgorithm.SHA256,
@@ -81,7 +99,7 @@ export async function hashLocalFile(localUri: string): Promise<string> {
 
 /**
  * Streams a local file directly to Cloudflare R2 (or backend signed endpoint) via HTTP PUT
- * with upload progress callbacks.
+ * with upload progress and cancelAsync() support for instant Leave Event halting.
  */
 export async function uploadFileToPresignedUrl({
   uploadUrl,
@@ -89,12 +107,14 @@ export async function uploadFileToPresignedUrl({
   mimeType,
   headers,
   onProgress,
+  registerAbort,
 }: {
   uploadUrl: string;
   localUri: string;
   mimeType: string;
   headers: Record<string, string>;
   onProgress: (ratio: number) => void;
+  registerAbort?: (abortFn: () => Promise<void> | void) => void;
 }): Promise<void> {
   const task = FileSystem.createUploadTask(
     uploadUrl,
@@ -114,21 +134,30 @@ export async function uploadFileToPresignedUrl({
     }
   );
 
+  if (registerAbort) {
+    registerAbort(() => task.cancelAsync());
+  }
+
   const result = await task.uploadAsync();
   if (!result || result.status < 200 || result.status >= 300) {
     throw new Error(`Direct upload failed with status ${result?.status ?? 'unknown'}`);
   }
 }
 
-/**
- * Singleton mobile sync engine configured with AsyncStorage, native streaming hash, and Expo Network.
- */
 export const mobileSyncEngine = createSyncEngine({
   storage: AsyncStorage,
   hashFile: hashLocalFile,
   requestPresign: (token, payload) => eventSyncApi.requestPresignedUpload(token, payload),
   uploadBinary: uploadFileToPresignedUrl,
   confirmUpload: (token, payload) => eventSyncApi.confirmUpload(token, payload),
+  onUploadConfirmed: async (item) => {
+    await deleteTempCacheFile(item.localUri);
+  },
+  onSessionRevoked: async (eventId, code, message) => {
+    if (sessionRevokedListener) {
+      await sessionRevokedListener(eventId, code, message);
+    }
+  },
   getNetworkState: async () => {
     const state = await Network.getNetworkStateAsync();
     return {
@@ -153,18 +182,36 @@ export async function requestMediaLibraryAccess(): Promise<{ granted: boolean; a
 }
 
 /**
- * Scans the device's recent camera roll sorted by modificationTime (Android DATE_MODIFIED DESC,
- * which reliably surfaces brand-new stock camera shots at index 0 across all OEMs).
- * Copies external Android photos into readable app cache to avoid Scoped Storage errors.
+ * Scans recent camera roll sorted by modificationTime (DATE_MODIFIED DESC).
+ * Strictly enforces [max(starts_at, capture_floor_at), effective_end + 120s] WITHOUT clamping timestamps.
  */
-export async function scanEventWindowMediaWithDiagnostics(event: EventRecord): Promise<ScanDiagnostics> {
+export async function scanEventWindowMediaWithDiagnostics(
+  event: EventRecord,
+  captureFloorAt?: string | null
+): Promise<ScanDiagnostics> {
+  if (mobileSyncEngine.isEventHalted(event.id)) {
+    return {
+      scanned: 0,
+      inWindow: 0,
+      added: 0,
+      skippedPaused: 0,
+      skippedDuplicate: 0,
+      errors: [],
+      newestAssetTime: null,
+      permissionAccess: 'halted',
+    };
+  }
+
   const perm = await requestMediaLibraryAccess();
   if (!perm.granted) {
     throw new Error('Photo library permission denied. Allow "All photos & videos" in Android Settings.');
   }
 
-  const startMs = Date.parse(event.starts_at) - 5 * 60 * 1000;
-  const endMs = Date.parse(event.ends_at) + 15 * 60 * 1000;
+  const startsMs = Date.parse(event.starts_at);
+  const floorMs = captureFloorAt ? Date.parse(captureFloorAt) : 0;
+  const minMs = Math.max(startsMs, Number.isNaN(floorMs) ? 0 : floorMs);
+  const effEndIso = event.effective_end || event.ended_at || event.ends_at;
+  const maxMs = Date.parse(effEndIso) + 120 * 1000;
 
   const page = await MediaLibrary.getAssetsAsync({
     first: 30,
@@ -192,7 +239,7 @@ export async function scanEventWindowMediaWithDiagnostics(event: EventRecord): P
       diag.newestAssetTime = new Date(bestMs).toLocaleTimeString();
     }
 
-    if (bestMs < startMs || bestMs > endMs) {
+    if (bestMs < minMs || bestMs > maxMs) {
       continue;
     }
     diag.inWindow++;
@@ -211,7 +258,6 @@ export async function scanEventWindowMediaWithDiagnostics(event: EventRecord): P
         continue;
       }
 
-      const clampedMs = Math.max(Date.parse(event.starts_at), Math.min(bestMs, Date.parse(event.ends_at)));
       const mimeType = asset.mediaType === 'video' ? 'video/mp4' : 'image/jpeg';
 
       const result = await mobileSyncEngine.enqueueMedia({
@@ -220,7 +266,8 @@ export async function scanEventWindowMediaWithDiagnostics(event: EventRecord): P
         filename: asset.filename || `camera_${asset.id}.${ext}`,
         mimeType,
         sizeBytes,
-        capturedAt: new Date(clampedMs).toISOString(),
+        capturedAt: new Date(bestMs).toISOString(),
+        captureFloorAt,
       });
 
       if (result.enqueued) {
@@ -238,7 +285,7 @@ export async function scanEventWindowMediaWithDiagnostics(event: EventRecord): P
   return diag;
 }
 
-export async function scanEventWindowMedia(event: EventRecord): Promise<number> {
-  const diag = await scanEventWindowMediaWithDiagnostics(event);
+export async function scanEventWindowMedia(event: EventRecord, captureFloorAt?: string | null): Promise<number> {
+  const diag = await scanEventWindowMediaWithDiagnostics(event, captureFloorAt);
   return diag.added;
 }

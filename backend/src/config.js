@@ -42,9 +42,13 @@ export function getConfig(overrides = {}) {
       region: env.R2_REGION || 'auto',
     },
     presignExpiresSeconds: Number(env.PRESIGN_EXPIRES_SECONDS || 300),
+    guestDownloadUrlTtlSeconds: Number(env.GUEST_DOWNLOAD_URL_TTL_SECONDS || 300),
+    hostDownloadUrlTtlSeconds: Number(env.HOST_DOWNLOAD_URL_TTL_SECONDS || 900),
     defaultEventQuotaBytes: Number(env.DEFAULT_EVENT_QUOTA_BYTES || 5 * 1024 * 1024 * 1024),
     maxImageBytes: Number(env.MAX_IMAGE_BYTES || 25 * 1024 * 1024),
     maxVideoBytes: Number(env.MAX_VIDEO_BYTES || 500 * 1024 * 1024),
+    defaultUploadFlushMinutes: Number(env.DEFAULT_UPLOAD_FLUSH_MINUTES || 15),
+    clockSkewToleranceSeconds: Number(env.CLOCK_SKEW_TOLERANCE_SECONDS || 120),
     eventWindowGraceMinutes: Number(env.EVENT_WINDOW_GRACE_MINUTES || 15),
     eventRetentionDays: Number(env.EVENT_RETENTION_DAYS || 30),
     allowedImageMimes: new Set([

@@ -4,6 +4,7 @@ import {
   Text,
   TextInput,
   TouchableOpacity,
+  Switch,
   StyleSheet,
   ScrollView,
   Alert,
@@ -27,17 +28,27 @@ export function HostCreateEventScreen({ onEventCreated }: Props) {
   const [title, setTitle] = useState('');
   const [durationHours, setDurationHours] = useState('4');
   const [quotaGb, setQuotaGb] = useState('5');
+  // Required explicit choice — no pre-selection
+  const [allowGuestViewMainGallery, setAllowGuestViewMainGallery] = useState<boolean | null>(null);
+  const [uploadFlushMinutes, setUploadFlushMinutes] = useState<number>(15);
+  const [allowGuestWithdrawOnLeave, setAllowGuestWithdrawOnLeave] = useState(false);
   const [loading, setLoading] = useState(false);
+
+  const canSubmit = !loading && title.trim().length >= 2 && allowGuestViewMainGallery !== null;
 
   async function handleCreate() {
     if (title.trim().length < 2) {
       Alert.alert('Missing Title', 'Enter an event title (at least 2 characters).');
       return;
     }
+    if (allowGuestViewMainGallery === null) {
+      Alert.alert('Choose Gallery Visibility', 'Select whether guests can view the Event Gallery.');
+      return;
+    }
 
     const hours = Math.max(0.5, Number(durationHours) || 4);
     const maxStorageBytes = Math.max(1, Number(quotaGb) || 5) * 1024 * 1024 * 1024;
-    const startsAt = new Date(Date.now() - 5 * 60 * 1000).toISOString(); // Active immediately
+    const startsAt = new Date(Date.now() - 5 * 60 * 1000).toISOString();
     const endsAt = new Date(Date.now() + hours * 3600 * 1000).toISOString();
 
     setLoading(true);
@@ -48,6 +59,9 @@ export function HostCreateEventScreen({ onEventCreated }: Props) {
         startsAt,
         endsAt,
         maxStorageBytes,
+        allowGuestViewMainGallery,
+        uploadFlushMinutes,
+        allowGuestWithdrawOnLeave,
       });
       onEventCreated({
         session,
@@ -66,7 +80,7 @@ export function HostCreateEventScreen({ onEventCreated }: Props) {
     <ScrollView contentContainerStyle={styles.container}>
       <Text style={styles.heading}>Create Event</Text>
       <Text style={styles.subtitle}>
-        Define the active time window. Guests only sync photos and videos captured inside this window.
+        Define the active window and privacy rules. Guests automatically get their own isolated album.
       </Text>
 
       <Text style={styles.label}>Host Email</Text>
@@ -116,11 +130,65 @@ export function HostCreateEventScreen({ onEventCreated }: Props) {
         </View>
       </View>
 
-      <TouchableOpacity style={styles.button} onPress={handleCreate} disabled={loading}>
+      <Text style={styles.sectionTitle}>What can guests see? (Required)</Text>
+      <TouchableOpacity
+        style={[styles.radioCard, allowGuestViewMainGallery === false && styles.radioCardSelected]}
+        onPress={() => setAllowGuestViewMainGallery(false)}
+      >
+        <Text style={styles.radioTitle}>
+          {allowGuestViewMainGallery === false ? '◉ ' : '○ '}Private: guests see only their own uploads
+        </Text>
+        <Text style={styles.radioSub}>
+          Only you can browse all guest albums. Guests see their own album and queue.
+        </Text>
+      </TouchableOpacity>
+
+      <TouchableOpacity
+        style={[styles.radioCard, allowGuestViewMainGallery === true && styles.radioCardSelected]}
+        onPress={() => setAllowGuestViewMainGallery(true)}
+      >
+        <Text style={styles.radioTitle}>
+          {allowGuestViewMainGallery === true ? '◉ ' : '○ '}Shared: guests can browse the Event Gallery
+        </Text>
+        <Text style={styles.radioSub}>
+          Guests can view everyone&apos;s approved albums and Highlights. You can change this anytime.
+        </Text>
+      </TouchableOpacity>
+
+      <Text style={styles.sectionTitle}>After the event ends (upload grace period)</Text>
+      <View style={styles.segmentRow}>
+        {[0, 15, 30].map((mins) => (
+          <TouchableOpacity
+            key={mins}
+            style={[styles.segmentBtn, uploadFlushMinutes === mins && styles.segmentBtnActive]}
+            onPress={() => setUploadFlushMinutes(mins)}
+          >
+            <Text style={[styles.segmentText, uploadFlushMinutes === mins && styles.segmentTextActive]}>
+              {mins === 0 ? 'Stop now' : `${mins} min`}
+            </Text>
+          </TouchableOpacity>
+        ))}
+      </View>
+
+      <View style={styles.switchRow}>
+        <View style={{ flex: 1, paddingRight: 12 }}>
+          <Text style={styles.switchTitle}>Let guests remove their photos when leaving</Text>
+          <Text style={styles.switchSub}>Off by default. Already-uploaded photos stay in your archive.</Text>
+        </View>
+        <Switch value={allowGuestWithdrawOnLeave} onValueChange={setAllowGuestWithdrawOnLeave} />
+      </View>
+
+      <TouchableOpacity
+        style={[styles.button, !canSubmit && styles.buttonDisabled]}
+        onPress={handleCreate}
+        disabled={!canSubmit}
+      >
         {loading ? (
           <ActivityIndicator color="#fff" />
         ) : (
-          <Text style={styles.buttonText}>Create Event & Generate QR</Text>
+          <Text style={styles.buttonText}>
+            {allowGuestViewMainGallery === null ? 'Choose who can see photos' : 'Create Event & Open Event Manager'}
+          </Text>
         )}
       </TouchableOpacity>
     </ScrollView>
@@ -130,26 +198,65 @@ export function HostCreateEventScreen({ onEventCreated }: Props) {
 const styles = StyleSheet.create({
   container: { padding: 20, backgroundColor: '#F8FAFC', flexGrow: 1 },
   heading: { fontSize: 26, fontWeight: '700', color: '#0F172A', marginBottom: 6 },
-  subtitle: { fontSize: 14, color: '#475569', marginBottom: 20, lineHeight: 20 },
-  label: { fontSize: 13, fontWeight: '600', color: '#334155', marginBottom: 6, marginTop: 12 },
+  subtitle: { fontSize: 14, color: '#475569', marginBottom: 16, lineHeight: 20 },
+  label: { fontSize: 13, fontWeight: '600', color: '#334155', marginBottom: 6, marginTop: 10 },
+  sectionTitle: { fontSize: 14, fontWeight: '700', color: '#0F172A', marginTop: 18, marginBottom: 8 },
   input: {
     backgroundColor: '#FFFFFF',
     borderWidth: 1,
     borderColor: '#CBD5E1',
     borderRadius: 10,
     paddingHorizontal: 14,
-    paddingVertical: 12,
+    paddingVertical: 11,
     fontSize: 15,
     color: '#0F172A',
   },
   row: { flexDirection: 'row', gap: 12 },
   half: { flex: 1 },
+  radioCard: {
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1.5,
+    borderColor: '#CBD5E1',
+    borderRadius: 12,
+    padding: 14,
+    marginBottom: 10,
+  },
+  radioCardSelected: { borderColor: '#2563EB', backgroundColor: '#EFF6FF' },
+  radioTitle: { fontSize: 14, fontWeight: '700', color: '#0F172A', marginBottom: 4 },
+  radioSub: { fontSize: 12, color: '#475569', lineHeight: 17 },
+  segmentRow: { flexDirection: 'row', gap: 8 },
+  segmentBtn: {
+    flex: 1,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    borderRadius: 10,
+    paddingVertical: 10,
+    alignItems: 'center',
+  },
+  segmentBtnActive: { backgroundColor: '#2563EB', borderColor: '#2563EB' },
+  segmentText: { fontSize: 13, fontWeight: '700', color: '#334155' },
+  segmentTextActive: { color: '#FFFFFF' },
+  switchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    borderRadius: 12,
+    padding: 14,
+    marginTop: 16,
+  },
+  switchTitle: { fontSize: 14, fontWeight: '700', color: '#0F172A' },
+  switchSub: { fontSize: 12, color: '#64748B', marginTop: 2 },
   button: {
-    marginTop: 28,
+    marginTop: 22,
+    marginBottom: 24,
     backgroundColor: '#2563EB',
     borderRadius: 12,
     paddingVertical: 15,
     alignItems: 'center',
   },
-  buttonText: { color: '#FFFFFF', fontSize: 16, fontWeight: '700' },
+  buttonDisabled: { opacity: 0.5 },
+  buttonText: { color: '#FFFFFF', fontSize: 15, fontWeight: '700' },
 });

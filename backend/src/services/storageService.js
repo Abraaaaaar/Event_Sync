@@ -196,5 +196,55 @@ export function createStorageService(config) {
         await fs.promises.unlink(fullPath);
       }
     },
+
+    /**
+     * Verifies object presence & size in R2 (or local storage) before confirming upload.
+     */
+    async headObject(objectKey) {
+      if (config.storageMode === 'local') {
+        const fullPath = resolveLocalPath(objectKey);
+        if (!fs.existsSync(fullPath)) return { exists: false, sizeBytes: 0 };
+        const stat = await fs.promises.stat(fullPath);
+        return { exists: true, sizeBytes: stat.size };
+      }
+      const endpointHost = `${config.r2.accountId}.r2.cloudflarestorage.com`;
+      const headUrl = generateS3PresignedUrl({
+        method: 'HEAD',
+        endpointHost,
+        bucketName: config.r2.bucketName,
+        objectKey,
+        accessKeyId: config.r2.accessKeyId,
+        secretAccessKey: config.r2.secretAccessKey,
+        region: config.r2.region,
+        expiresSeconds: 60,
+      });
+      const res = await fetch(headUrl, { method: 'HEAD' });
+      if (res.status === 404) return { exists: false, sizeBytes: 0 };
+      if (!res.ok) throw new Error(`R2 HEAD failed (${res.status})`);
+      return { exists: true, sizeBytes: Number(res.headers.get('content-length') || 0) };
+    },
+
+    /**
+     * Deletes an object from local disk or Cloudflare R2.
+     */
+    async deleteObject(objectKey) {
+      if (!objectKey) return;
+      if (config.storageMode === 'local') {
+        await this.deleteLocalObject(objectKey);
+        return;
+      }
+      const endpointHost = `${config.r2.accountId}.r2.cloudflarestorage.com`;
+      const deleteUrl = generateS3PresignedUrl({
+        method: 'DELETE',
+        endpointHost,
+        bucketName: config.r2.bucketName,
+        objectKey,
+        accessKeyId: config.r2.accessKeyId,
+        secretAccessKey: config.r2.secretAccessKey,
+        region: config.r2.region,
+        expiresSeconds: 60,
+      });
+      await fetch(deleteUrl, { method: 'DELETE' }).catch(() => {});
+    },
   };
 }

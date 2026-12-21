@@ -102,12 +102,56 @@ describe('Cloudflare R2 AWS SigV4 Presigned URL Generator', () => {
   });
 });
 
-describe('End-to-End Backend API & Bulk ZIP Export Integration', () => {
+describe('End-to-End Backend API: Lifecycle, Privacy, Albums & Event Manager', () => {
   let server;
   let baseUrl;
   let tmpDir;
+  let fakeNowMs;
+
+  async function api(pathStr, { method = 'GET', token, body } = {}) {
+    const headers = {};
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(`${baseUrl}${pathStr}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const json = await res.json().catch(() => ({}));
+    return { status: res.status, json };
+  }
+
+  async function uploadPhoto(guestToken, label, capturedAtIso) {
+    const bytes = Buffer.from(`FAKE_JPEG_${label}_${Math.random()}`);
+    const sha256Hash = crypto.createHash('sha256').update(bytes).digest('hex');
+    const pre = await api('/media/presign', {
+      method: 'POST',
+      token: guestToken,
+      body: {
+        filename: `${label}.jpg`,
+        mimeType: 'image/jpeg',
+        sizeBytes: bytes.length,
+        sha256Hash,
+        capturedAt: capturedAtIso || new Date(fakeNowMs).toISOString(),
+      },
+    });
+    if (pre.status !== 200 || pre.json.duplicate) return { pre };
+    const putRes = await fetch(pre.json.uploadUrl, {
+      method: 'PUT',
+      headers: pre.json.headers,
+      body: bytes,
+    });
+    assert.equal(putRes.status, 200);
+    const conf = await api('/media/confirm', {
+      method: 'POST',
+      token: guestToken,
+      body: { mediaId: pre.json.mediaId, width: 1200, height: 900 },
+    });
+    return { pre, conf, bytes, sha256Hash };
+  }
 
   before(async () => {
+    fakeNowMs = Date.parse('2026-12-21T12:00:00.000Z');
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eventsync-test-'));
     const config = getConfig({
       DATABASE_MODE: 'local',
@@ -122,7 +166,7 @@ describe('End-to-End Backend API & Bulk ZIP Export Integration', () => {
     const { port } = server.address();
     baseUrl = `http://127.0.0.1:${port}`;
     config.publicApiBaseUrl = baseUrl;
-    var handler = createApp({ config });
+    var handler = createApp({ config, nowFn: () => new Date(fakeNowMs) });
   });
 
   after(async () => {
@@ -130,124 +174,449 @@ describe('End-to-End Backend API & Bulk ZIP Export Integration', () => {
     if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('runs the full host + guest + presign + upload + dedupe + moderate + ZIP export lifecycle', async () => {
-    // 1. Host authenticates
-    const authRes = await fetch(`${baseUrl}/auth/host`, {
+  it('requires explicit allowGuestViewMainGallery, enforces album isolation & gallery visibility, and exports foldered ZIP', async () => {
+    const { json: hostAuth } = await api('/auth/host', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'host@eventsync.dev', displayName: 'Maya' }),
+      body: { email: 'host@eventsync.dev', displayName: 'Maya' },
     });
-    assert.equal(authRes.status, 200);
-    const { token: hostToken } = await authRes.json();
+    const hostToken = hostAuth.token;
 
-    // 2. Host creates an active event
-    const startsAt = new Date(Date.now() - 60_000).toISOString();
-    const endsAt = new Date(Date.now() + 3_600_000).toISOString();
-    const createRes = await fetch(`${baseUrl}/events`, {
+    const startsAt = new Date(fakeNowMs - 60_000).toISOString();
+    const endsAt = new Date(fakeNowMs + 3_600_000).toISOString();
+
+    // Missing allowGuestViewMainGallery -> 400 VISIBILITY_SETTING_REQUIRED
+    const missingVis = await api('/events', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${hostToken}` },
-      body: JSON.stringify({ title: 'Graduation Dinner', startsAt, endsAt }),
+      token: hostToken,
+      body: { title: 'Graduation Dinner', startsAt, endsAt },
     });
-    assert.equal(createRes.status, 201);
-    const { event, inviteCode, qrPayload } = await createRes.json();
-    assert.equal(qrPayload, `eventsync://join/${inviteCode}`);
+    assert.equal(missingVis.status, 400);
+    assert.equal(missingVis.json.code, 'VISIBILITY_SETTING_REQUIRED');
 
-    // 3. Guest joins anonymously with invite code
-    const joinRes = await fetch(`${baseUrl}/events/${inviteCode}/join`, {
+    // Create private event (allowGuestViewMainGallery = false)
+    const created = await api('/events', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ displayName: 'Alex' }),
+      token: hostToken,
+      body: {
+        title: 'Graduation Dinner',
+        startsAt,
+        endsAt,
+        allowGuestViewMainGallery: false,
+        uploadFlushMinutes: 15,
+      },
     });
-    assert.equal(joinRes.status, 200);
-    const { token: guestToken } = await joinRes.json();
+    assert.equal(created.status, 201);
+    const { event, inviteCode } = created.json;
 
-    // 4. Guest requests presigned upload URL for photo #1
-    const photoBytes = Buffer.from('FAKE_JPEG_BINARY_DATA_PHOTO_ONE');
-    const photoHash = crypto.createHash('sha256').update(photoBytes).digest('hex');
-    const presignRes = await fetch(`${baseUrl}/media/presign`, {
+    // Guest A joins (idempotent on same deviceInstallId)
+    const joinA1 = await api(`/events/${inviteCode}/join`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${guestToken}` },
-      body: JSON.stringify({
-        filename: 'toast.jpg',
-        mimeType: 'image/jpeg',
-        sizeBytes: photoBytes.length,
-        sha256Hash: photoHash,
-        capturedAt: new Date().toISOString(),
-      }),
+      body: { displayName: 'Alex', deviceInstallId: 'dev-alex' },
     });
-    assert.equal(presignRes.status, 200);
-    const presignData = await presignRes.json();
-    assert.equal(presignData.duplicate, false);
-    assert.ok(presignData.uploadUrl);
+    assert.equal(joinA1.status, 200);
+    assert.ok(joinA1.json.guestAlbum.id);
 
-    // 5. Guest uploads directly to presigned URL
-    const putRes = await fetch(presignData.uploadUrl, {
+    const joinA2 = await api(`/events/${inviteCode}/join`, {
+      method: 'POST',
+      body: { displayName: 'Alex', deviceInstallId: 'dev-alex' },
+    });
+    assert.equal(joinA2.status, 200);
+    assert.equal(joinA2.json.member.id, joinA1.json.member.id);
+    assert.equal(joinA2.json.guestAlbum.id, joinA1.json.guestAlbum.id);
+    const tokenA = joinA1.json.token;
+
+    // Guest B joins
+    const joinB = await api(`/events/${inviteCode}/join`, {
+      method: 'POST',
+      body: { displayName: 'Sam', deviceInstallId: 'dev-sam' },
+    });
+    assert.equal(joinB.status, 200);
+    const tokenB = joinB.json.token;
+
+    // Alex uploads a photo -> lands ONLY in Alex's album, NOT in Highlights
+    const upA = await uploadPhoto(tokenA, 'toast');
+    assert.equal(upA.conf.status, 200);
+    assert.equal(upA.pre.json.guestAlbumId, joinA1.json.guestAlbum.id);
+
+    // Highlights is empty until host explicitly features an item
+    const hostHighlights0 = await api(`/events/${event.id}/highlights`, { token: hostToken });
+    assert.equal(hostHighlights0.status, 200);
+    assert.equal(hostHighlights0.json.count, 0);
+
+    // Private gallery: Guest B gets 403 GALLERY_RESTRICTED on albums, album media, and highlights
+    assert.equal((await api(`/events/${event.id}/albums`, { token: tokenB })).json.code, 'GALLERY_RESTRICTED');
+    assert.equal(
+      (await api(`/events/${event.id}/albums/${joinA1.json.guestAlbum.id}/media`, { token: tokenB })).json.code,
+      'GALLERY_RESTRICTED'
+    );
+    assert.equal((await api(`/events/${event.id}/highlights`, { token: tokenB })).json.code, 'GALLERY_RESTRICTED');
+
+    // Guest A can ALWAYS view own album via /me/album even when gallery is private
+    const myAlbumA = await api('/me/album', { token: tokenA });
+    assert.equal(myAlbumA.status, 200);
+    assert.equal(myAlbumA.json.count, 1);
+
+    // Host enables Event Gallery for guests and features Alex's photo
+    const toggleOn = await api(`/events/${event.id}/settings`, {
+      method: 'PATCH',
+      token: hostToken,
+      body: { allowGuestViewMainGallery: true },
+    });
+    assert.equal(toggleOn.status, 200);
+    assert.equal(toggleOn.json.event.allow_guest_view_main_gallery, true);
+
+    const feat = await api(`/events/${event.id}/media/${upA.pre.json.mediaId}/feature`, {
       method: 'PUT',
-      headers: presignData.headers,
-      body: photoBytes,
+      token: hostToken,
     });
-    assert.equal(putRes.status, 200);
+    assert.equal(feat.status, 200);
+    assert.equal(feat.json.featured, true);
 
-    // 6. Guest confirms upload
-    const confirmRes = await fetch(`${baseUrl}/media/confirm`, {
+    // Now Guest B can browse Event Gallery (albums + Alex's album + Highlights) without host operational fields
+    const guestAlbums = await api(`/events/${event.id}/albums`, { token: tokenB });
+    assert.equal(guestAlbums.status, 200);
+    const alexCard = guestAlbums.json.albums.find((a) => a.id === joinA1.json.guestAlbum.id);
+    assert.ok(alexCard);
+    assert.equal(alexCard.approved_count, 1);
+    assert.equal(alexCard.last_seen_at, undefined);
+    assert.equal(alexCard.pending_queue_count, undefined);
+
+    const guestHighlights = await api(`/events/${event.id}/highlights`, { token: tokenB });
+    assert.equal(guestHighlights.status, 200);
+    assert.equal(guestHighlights.json.count, 1);
+
+    // Host hides Alex's photo -> removed from Highlights & hidden from Guest B, still visible to Alex as 'hidden'
+    const hideRes = await api(`/events/${event.id}/media/${upA.pre.json.mediaId}/moderation`, {
+      method: 'PATCH',
+      token: hostToken,
+      body: { moderationStatus: 'hidden' },
+    });
+    assert.equal(hideRes.status, 200);
+    assert.equal((await api(`/events/${event.id}/highlights`, { token: tokenB })).json.count, 0);
+    assert.equal(
+      (await api(`/events/${event.id}/albums/${joinA1.json.guestAlbum.id}/media`, { token: tokenB })).json.count,
+      0
+    );
+    const alexOwnAfterHide = await api('/me/album', { token: tokenA });
+    assert.equal(alexOwnAfterHide.json.count, 1);
+    assert.equal(alexOwnAfterHide.json.media[0].moderation_status, 'hidden');
+
+    // Featuring a hidden photo -> 409 MEDIA_NOT_APPROVED
+    const featHidden = await api(`/events/${event.id}/media/${upA.pre.json.mediaId}/feature`, {
+      method: 'PUT',
+      token: hostToken,
+    });
+    assert.equal(featHidden.status, 409);
+    assert.equal(featHidden.json.code, 'MEDIA_NOT_APPROVED');
+
+    // Re-approve & export ZIP
+    await api(`/events/${event.id}/media/${upA.pre.json.mediaId}/moderation`, {
+      method: 'PATCH',
+      token: hostToken,
+      body: { moderationStatus: 'approved' },
+    });
+    const exp = await api(`/events/${event.id}/export`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${guestToken}` },
-      body: JSON.stringify({ mediaId: presignData.mediaId, width: 4032, height: 3024 }),
+      token: hostToken,
+      body: { scope: 'all' },
     });
-    assert.equal(confirmRes.status, 200);
-
-    // 7. Re-requesting presign with identical SHA-256 returns duplicate: true
-    const dupRes = await fetch(`${baseUrl}/media/presign`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${guestToken}` },
-      body: JSON.stringify({
-        filename: 'toast_copy.jpg',
-        mimeType: 'image/jpeg',
-        sizeBytes: photoBytes.length,
-        sha256Hash: photoHash,
-        capturedAt: new Date().toISOString(),
-      }),
-    });
-    assert.equal(dupRes.status, 200);
-    const dupData = await dupRes.json();
-    assert.equal(dupData.duplicate, true);
-
-    // 8. Host lists gallery & triggers bulk ZIP export
-    const galleryRes = await fetch(`${baseUrl}/events/${event.id}/media`, {
-      headers: { Authorization: `Bearer ${hostToken}` },
-    });
-    assert.equal(galleryRes.status, 200);
-    const gallery = await galleryRes.json();
-    assert.equal(gallery.count, 1);
-    assert.equal(gallery.media[0].contributor_name, 'Alex');
-
-    const exportRes = await fetch(`${baseUrl}/events/${event.id}/export`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${hostToken}` },
-    });
-    assert.equal(exportRes.status, 200);
-    const exportData = await exportRes.json();
-    assert.equal(exportData.fileCount, 1);
-    assert.ok(exportData.downloadUrl);
-
-    // Verify downloaded ZIP starts with PK\x03\x04 local file header signature
-    const zipRes = await fetch(exportData.downloadUrl);
-    assert.equal(zipRes.status, 200);
-    const zipBuf = Buffer.from(await zipRes.arrayBuffer());
+    assert.equal(exp.status, 200);
+    assert.equal(exp.json.fileCount, 1);
+    const zipBuf = Buffer.from(await (await fetch(exp.json.downloadUrl)).arrayBuffer());
     assert.equal(zipBuf.readUInt32LE(0), 0x04034b50);
+  });
 
-    // 9. Host moderates/deletes the photo
-    const delRes = await fetch(`${baseUrl}/events/${event.id}/media/${presignData.mediaId}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${hostToken}` },
+  it('enforces Guest Leave Event revocation, retention rules, idempotency, and rejoin capture floor', async () => {
+    const { json: hostAuth } = await api('/auth/host', {
+      method: 'POST',
+      body: { email: 'leavehost@eventsync.dev', displayName: 'Host' },
     });
-    assert.equal(delRes.status, 200);
+    const hostToken = hostAuth.token;
+    const { json: created } = await api('/events', {
+      method: 'POST',
+      token: hostToken,
+      body: {
+        title: 'Leave Test Event',
+        startsAt: new Date(fakeNowMs - 60_000).toISOString(),
+        endsAt: new Date(fakeNowMs + 3_600_000).toISOString(),
+        allowGuestViewMainGallery: false,
+        allowGuestWithdrawOnLeave: false,
+      },
+    });
+    const { event, inviteCode } = created;
 
-    const galleryAfter = await (
-      await fetch(`${baseUrl}/events/${event.id}/media`, {
-        headers: { Authorization: `Bearer ${hostToken}` },
-      })
-    ).json();
-    assert.equal(galleryAfter.count, 0);
+    const join1 = await api(`/events/${inviteCode}/join`, {
+      method: 'POST',
+      body: { displayName: 'Jordan', deviceInstallId: 'dev-jordan' },
+    });
+    const token1 = join1.json.token;
+
+    // Upload 1 completed photo + 1 pending presigned photo
+    const done = await uploadPhoto(token1, 'done');
+    assert.equal(done.conf.status, 200);
+    const pendingPre = await api('/media/presign', {
+      method: 'POST',
+      token: token1,
+      body: {
+        filename: 'pending.jpg',
+        mimeType: 'image/jpeg',
+        sizeBytes: 128,
+        sha256Hash: crypto.createHash('sha256').update('pending-bytes').digest('hex'),
+        capturedAt: new Date(fakeNowMs).toISOString(),
+      },
+    });
+    assert.equal(pendingPre.status, 200);
+
+    // Withdraw is rejected when allowGuestWithdrawOnLeave=false
+    const badLeave = await api(`/events/${event.id}/leave`, {
+      method: 'POST',
+      token: token1,
+      body: { uploadRetention: 'withdraw' },
+    });
+    assert.equal(badLeave.status, 403);
+    assert.equal(badLeave.json.code, 'WITHDRAW_NOT_ALLOWED');
+
+    // Leave with default 'keep'
+    const leaveRes = await api(`/events/${event.id}/leave`, {
+      method: 'POST',
+      token: token1,
+      body: { uploadRetention: 'keep' },
+    });
+    assert.equal(leaveRes.status, 200);
+    assert.equal(leaveRes.json.memberStatus, 'left');
+    assert.equal(leaveRes.json.cancelledAssetCount, 1);
+    assert.equal(leaveRes.json.retainedAssetCount, 1);
+
+    // Old token is immediately revoked on /me and /media/confirm
+    assert.equal((await api('/me', { token: token1 })).json.code, 'SESSION_REVOKED');
+    assert.equal(
+      (await api('/media/confirm', { method: 'POST', token: token1, body: { mediaId: pendingPre.json.mediaId } })).json
+        .code,
+      'SESSION_REVOKED'
+    );
+
+    // Leave endpoint is idempotent with the stale token
+    const leaveRetry = await api(`/events/${event.id}/leave`, {
+      method: 'POST',
+      token: token1,
+      body: { uploadRetention: 'keep' },
+    });
+    assert.equal(leaveRetry.status, 200);
+    assert.equal(leaveRetry.json.alreadyLeft, true);
+
+    // Advance time 5 minutes, Jordan rejoins -> capture_floor_at blocks photos taken while away
+    const whileAwayIso = new Date(fakeNowMs + 2 * 60_000).toISOString();
+    fakeNowMs += 5 * 60_000;
+    const rejoin = await api(`/events/${inviteCode}/join`, {
+      method: 'POST',
+      body: { displayName: 'Jordan', deviceInstallId: 'dev-jordan' },
+    });
+    assert.equal(rejoin.status, 200);
+    assert.equal(rejoin.json.member.rejoined, true);
+    const token2 = rejoin.json.token;
+
+    const blockedAway = await uploadPhoto(token2, 'while_away', whileAwayIso);
+    assert.equal(blockedAway.pre.status, 403);
+    assert.equal(blockedAway.pre.json.code, 'CAPTURED_BEFORE_REJOIN');
+
+    const allowedNow = await uploadPhoto(token2, 'after_rejoin', new Date(fakeNowMs + 1000).toISOString());
+    assert.equal(allowedNow.conf.status, 200);
+  });
+
+  it('enforces Event Manager member moderation (Mute, Remove, Ban, Unban) and Invite Lock/Rotate', async () => {
+    const { json: hostAuth } = await api('/auth/host', {
+      method: 'POST',
+      body: { email: 'mgr@eventsync.dev', displayName: 'Manager' },
+    });
+    const hostToken = hostAuth.token;
+    const { json: created } = await api('/events', {
+      method: 'POST',
+      token: hostToken,
+      body: {
+        title: 'Manager Test',
+        startsAt: new Date(fakeNowMs - 60_000).toISOString(),
+        endsAt: new Date(fakeNowMs + 3_600_000).toISOString(),
+        allowGuestViewMainGallery: true,
+      },
+    });
+    const { event, inviteCode } = created;
+
+    const join = await api(`/events/${inviteCode}/join`, {
+      method: 'POST',
+      body: { displayName: 'Spammer', deviceInstallId: 'dev-spam' },
+    });
+    const memberId = join.json.member.id;
+    const guestToken = join.json.token;
+    await uploadPhoto(guestToken, 'ok1');
+
+    // Host lists members
+    const listRes = await api(`/events/${event.id}/members`, { token: hostToken });
+    assert.equal(listRes.status, 200);
+    assert.equal(listRes.json.count, 1);
+    assert.equal(listRes.json.members[0].media_count, 1);
+
+    // Mute uploads -> presign blocked with MEMBER_UPLOAD_MUTED, /me still works
+    await api(`/events/${event.id}/members/${memberId}/mute`, {
+      method: 'PATCH',
+      token: hostToken,
+      body: { uploadsMuted: true },
+    });
+    const mutedUp = await uploadPhoto(guestToken, 'blocked');
+    assert.equal(mutedUp.pre.status, 403);
+    assert.equal(mutedUp.pre.json.code, 'MEMBER_UPLOAD_MUTED');
+    assert.equal((await api('/me', { token: guestToken })).status, 200);
+
+    // Ban member with mediaAction='delete' -> token revoked, media deleted, rejoin blocked with MEMBER_BANNED
+    const banRes = await api(`/events/${event.id}/members/${memberId}/ban`, {
+      method: 'POST',
+      token: hostToken,
+      body: { mediaAction: 'delete', reason: 'Spam' },
+    });
+    assert.equal(banRes.status, 200);
+    assert.equal(banRes.json.member.status, 'banned');
+    assert.equal(banRes.json.deletedMediaCount, 1);
+    assert.equal((await api('/me', { token: guestToken })).json.code, 'MEMBER_BANNED');
+
+    const blockedRejoin = await api(`/events/${inviteCode}/join`, {
+      method: 'POST',
+      body: { displayName: 'Spammer', deviceInstallId: 'dev-spam' },
+    });
+    assert.equal(blockedRejoin.status, 403);
+    assert.equal(blockedRejoin.json.code, 'MEMBER_BANNED');
+
+    // Unban member -> can rejoin again
+    const unbanRes = await api(`/events/${event.id}/members/${memberId}/unban`, {
+      method: 'POST',
+      token: hostToken,
+    });
+    assert.equal(unbanRes.status, 200);
+    assert.equal(unbanRes.json.member.status, 'left');
+
+    // Lock new joins -> blocks rejoin with JOINS_LOCKED
+    await api(`/events/${event.id}/settings`, {
+      method: 'PATCH',
+      token: hostToken,
+      body: { joinsLocked: true },
+    });
+    const lockedJoin = await api(`/events/${inviteCode}/join`, {
+      method: 'POST',
+      body: { displayName: 'Newbie', deviceInstallId: 'dev-newbie' },
+    });
+    assert.equal(lockedJoin.status, 403);
+    assert.equal(lockedJoin.json.code, 'JOINS_LOCKED');
+
+    // Unlock and rotate invite code -> old code returns 404, new code works
+    await api(`/events/${event.id}/settings`, {
+      method: 'PATCH',
+      token: hostToken,
+      body: { joinsLocked: false },
+    });
+    const rotated = await api(`/events/${event.id}/invite/rotate`, {
+      method: 'POST',
+      token: hostToken,
+    });
+    assert.equal(rotated.status, 200);
+    assert.notEqual(rotated.json.inviteCode, inviteCode);
+    assert.equal(
+      (await api(`/events/${inviteCode}/join`, { method: 'POST', body: { displayName: 'X', deviceInstallId: 'd1' } }))
+        .status,
+      404
+    );
+    assert.equal(
+      (
+        await api(`/events/${rotated.json.inviteCode}/join`, {
+          method: 'POST',
+          body: { displayName: 'X', deviceInstallId: 'd1' },
+        })
+      ).status,
+      200
+    );
+  });
+
+  it('enforces Host End Event (flush vs hard cutoff), confirm grace window, and Archive', async () => {
+    const { json: hostAuth } = await api('/auth/host', {
+      method: 'POST',
+      body: { email: 'endhost@eventsync.dev', displayName: 'EndHost' },
+    });
+    const hostToken = hostAuth.token;
+    const { json: created } = await api('/events', {
+      method: 'POST',
+      token: hostToken,
+      body: {
+        title: 'End Lifecycle Test',
+        startsAt: new Date(fakeNowMs - 60_000).toISOString(),
+        endsAt: new Date(fakeNowMs + 3_600_000).toISOString(),
+        allowGuestViewMainGallery: false,
+        uploadFlushMinutes: 10,
+      },
+    });
+    const { event, inviteCode } = created;
+    const join = await api(`/events/${inviteCode}/join`, {
+      method: 'POST',
+      body: { displayName: 'Guest1', deviceInstallId: 'dev-end-1' },
+    });
+    const guestToken = join.json.token;
+
+    // Report heartbeat with pendingQueueCount=3 -> reflected in end-preview
+    await api('/me/heartbeat', { method: 'POST', token: guestToken, body: { pendingQueueCount: 3 } });
+    const preview = await api(`/events/${event.id}/end-preview`, { token: hostToken });
+    assert.equal(preview.status, 200);
+    assert.equal(preview.json.reportedPendingItems, 3);
+
+    const preEndCaptureIso = new Date(fakeNowMs - 10_000).toISOString();
+
+    // Host ends event in 'flush' mode (10 min grace)
+    const endRes = await api(`/events/${event.id}/end`, {
+      method: 'POST',
+      token: hostToken,
+      body: { mode: 'flush' },
+    });
+    assert.equal(endRes.status, 200);
+    assert.equal(endRes.json.uploadPhase, 'flush');
+    assert.equal(endRes.json.alreadyEnded, false);
+
+    // Second End call is idempotent
+    const endRes2 = await api(`/events/${event.id}/end`, {
+      method: 'POST',
+      token: hostToken,
+      body: { mode: 'hard' },
+    });
+    assert.equal(endRes2.json.alreadyEnded, true);
+
+    // New joins rejected with EVENT_ENDED
+    const lateJoin = await api(`/events/${inviteCode}/join`, {
+      method: 'POST',
+      body: { displayName: 'Late', deviceInstallId: 'dev-late' },
+    });
+    assert.equal(lateJoin.status, 403);
+    assert.equal(lateJoin.json.code, 'EVENT_ENDED');
+
+    // During flush: pre-end capture succeeds, post-end capture (beyond 120s skew) rejected
+    const flushOk = await uploadPhoto(guestToken, 'pre_end', preEndCaptureIso);
+    assert.equal(flushOk.conf.status, 200);
+
+    const postEndCaptureIso = new Date(fakeNowMs + 5 * 60_000).toISOString();
+    const flushBlocked = await uploadPhoto(guestToken, 'post_end', postEndCaptureIso);
+    assert.equal(flushBlocked.pre.status, 403);
+    assert.equal(flushBlocked.pre.json.code, 'CAPTURED_AFTER_EVENT_END');
+
+    // Archiving while flush is in progress -> 409 FLUSH_IN_PROGRESS
+    const earlyArchive = await api(`/events/${event.id}/archive`, { method: 'POST', token: hostToken });
+    assert.equal(earlyArchive.status, 409);
+    assert.equal(earlyArchive.json.code, 'FLUSH_IN_PROGRESS');
+
+    // Advance past flush deadline (11 min) -> presign rejected, archive succeeds, guest gets 410 EVENT_ARCHIVED
+    fakeNowMs += 11 * 60_000;
+    const closedUp = await uploadPhoto(guestToken, 'after_flush', preEndCaptureIso);
+    assert.equal(closedUp.pre.status, 403);
+    assert.equal(closedUp.pre.json.code, 'EVENT_ENDED');
+
+    const arch = await api(`/events/${event.id}/archive`, { method: 'POST', token: hostToken });
+    assert.equal(arch.status, 200);
+    assert.equal(arch.json.event.status, 'archived');
+
+    const guestArchived = await api('/me', { token: guestToken });
+    assert.equal(guestArchived.status, 410);
+    assert.equal(guestArchived.json.code, 'EVENT_ARCHIVED');
   });
 });
