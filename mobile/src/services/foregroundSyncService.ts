@@ -16,9 +16,10 @@ import {
 } from './notificationThrottle';
 import type { GuestSession } from '../types';
 
-// Version bumped to v5 so Android registers a new LOW-importance silent channel
-// (Android permanently caches channel importance per ID).
-const CHANNEL_ID = 'eventsync-live-toggle-v5';
+// Version bumped to v6 so Android registers a MIN-importance silent channel
+// (no heads-up popups, no status-bar flicker, no sound/vibration) while keeping
+// the single persistent Pause/Resume toggle accessible in the shade.
+const CHANNEL_ID = 'eventsync-live-toggle-v6';
 const CATEGORY_ON = 'EVENTSYNC_ON';
 const CATEGORY_PAUSED = 'EVENTSYNC_PAUSED';
 const NOTIFICATION_ID = 'eventsync-live-notification';
@@ -39,7 +40,6 @@ let activeSession: GuestSession | null = null;
 let mediaLibSub: { remove(): void } | null = null;
 let appStateSub: { remove(): void } | null = null;
 let syncIntervalId: ReturnType<typeof setInterval> | null = null;
-let syncEngineUnsub: (() => void) | null = null;
 let syncCycleInFlight = false;
 let lastScanDiag: ScanDiagnostics | null = null;
 let lastScanError: string | null = null;
@@ -68,9 +68,11 @@ async function ensureCategories() {
   if (categoriesReady) return;
   if (Platform.OS === 'android') {
     await Notifications.setNotificationChannelAsync(CHANNEL_ID, {
-      name: 'EventSync Live Sync Status',
-      importance: Notifications.AndroidImportance.LOW,
+      name: 'EventSync Live Sync Controls',
+      importance: Notifications.AndroidImportance.MIN,
+      sound: null,
       enableVibrate: false,
+      enableLights: false,
       showBadge: false,
     });
   }
@@ -89,7 +91,6 @@ const notificationDispatcher = createNotificationDispatcher({
   minIntervalMs: 3000,
   send: async (payload: NotificationPayload) => {
     await ensureCategories();
-    const pendingCount = Number(payload.pendingCount || 0);
     await Notifications.scheduleNotificationAsync({
       identifier: NOTIFICATION_ID,
       content: {
@@ -98,10 +99,11 @@ const notificationDispatcher = createNotificationDispatcher({
           : `EventSync ON • ${payload.eventTitle}`,
         body: payload.syncPaused
           ? 'Private mode: photos taken in your device camera will NOT upload.'
-          : `Auto-syncing device camera photos${pendingCount > 0 ? ` (${pendingCount} queued)` : ''}.`,
+          : 'Auto-syncing device camera photos silently.',
         categoryIdentifier: payload.syncPaused ? CATEGORY_PAUSED : CATEGORY_ON,
         sticky: true,
         autoDismiss: false,
+        sound: false,
         ...(Platform.OS === 'android' ? { channelId: CHANNEL_ID } : {}),
       },
       trigger: null,
@@ -125,12 +127,6 @@ export function subscribeToSyncWatcherStatus(listener: WatcherStatusListener): (
   return () => {
     watcherListeners.delete(listener);
   };
-}
-
-function getPendingCountForEvent(eventId: string): number {
-  return mobileSyncEngine
-    .getQueue(eventId)
-    .filter((q) => ['queued', 'uploading', 'waiting_wifi'].includes(q.status)).length;
 }
 
 async function loadActiveSession(): Promise<GuestSession | null> {
@@ -182,10 +178,6 @@ function detachAllWatchers() {
     appStateSub.remove();
     appStateSub = null;
   }
-  if (syncEngineUnsub) {
-    syncEngineUnsub();
-    syncEngineUnsub = null;
-  }
   activeSession = null;
   lastScanDiag = null;
   lastScanError = null;
@@ -235,14 +227,8 @@ export async function runBackgroundSyncCycle(
       emitWatcherStatus();
     }
 
+    // Uploads run completely silently — do NOT dispatch or re-post OS notifications per upload.
     await mobileSyncEngine.processQueue({ token: session.token, eventId: session.event.id });
-
-    // Coalesced / deduplicated notification update (never spams identical counts)
-    await displayForegroundNotification({
-      eventTitle: session.event.title,
-      syncPaused: mobileSyncEngine.getSettings().syncPaused,
-      pendingCount: getPendingCountForEvent(session.event.id),
-    });
 
     return lastScanDiag;
   } finally {
@@ -261,18 +247,6 @@ export async function ensureBackgroundSyncWatchersActive(session: GuestSession):
   const phase = session.event.upload_phase || 'open';
   const isClosed = phase === 'closed' || phase === 'archived';
   const isPaused = mobileSyncEngine.getSettings().syncPaused;
-
-  if (!syncEngineUnsub) {
-    syncEngineUnsub = mobileSyncEngine.subscribe((_queue, nextSettings) => {
-      if (!activeSession) return;
-      if (mobileSyncEngine.isEventHalted(activeSession.event.id)) return;
-      displayForegroundNotification({
-        eventTitle: activeSession.event.title,
-        syncPaused: nextSettings.syncPaused,
-        pendingCount: getPendingCountForEvent(activeSession.event.id),
-      }).catch(() => {});
-    });
-  }
 
   if (!appStateSub) {
     appStateSub = AppState.addEventListener('change', (state) => {
@@ -322,7 +296,6 @@ export async function handleNotificationAction(actionId?: string, responseKey?: 
       {
         eventTitle: session.event.title,
         syncPaused: true,
-        pendingCount: getPendingCountForEvent(session.event.id),
       },
       { force: true }
     );
@@ -335,7 +308,6 @@ export async function handleNotificationAction(actionId?: string, responseKey?: 
       {
         eventTitle: session.event.title,
         syncPaused: false,
-        pendingCount: getPendingCountForEvent(session.event.id),
       },
       { force: true }
     );
@@ -436,7 +408,6 @@ export async function startForegroundSync(session: GuestSession): Promise<boolea
       {
         eventTitle: session.event.title,
         syncPaused: mobileSyncEngine.getSettings().syncPaused,
-        pendingCount: getPendingCountForEvent(session.event.id),
       },
       { force: true }
     );
@@ -467,7 +438,6 @@ export async function toggleSyncPausedForSession(
     {
       eventTitle: session.event.title,
       syncPaused: updated.syncPaused,
-      pendingCount: getPendingCountForEvent(session.event.id),
     },
     { force: true }
   );

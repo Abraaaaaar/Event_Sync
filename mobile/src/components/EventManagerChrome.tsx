@@ -1,5 +1,6 @@
 import React from 'react';
-import { View, Text, TouchableOpacity, Image, StyleSheet } from 'react-native';
+import { View, Text, TouchableOpacity, Image, StyleSheet, Share } from 'react-native';
+import QRCode from 'react-native-qrcode-svg';
 import type { EventRecord, GuestAlbumSummary } from '../types';
 
 export function getEventStatusBadge(event: EventRecord): { label: string; bg: string } {
@@ -159,6 +160,57 @@ export function GuestAlbumCard({
   );
 }
 
+export function EventInviteShareCard({
+  event,
+  qrPayload,
+  webFallbackUrl,
+  isEnded,
+  joinsLockedNotice,
+}: {
+  event: EventRecord;
+  qrPayload?: string;
+  webFallbackUrl?: string;
+  isEnded: boolean;
+  joinsLockedNotice?: boolean;
+}) {
+  if (isEnded) {
+    return (
+      <View style={chromeStyles.noticeBox}>
+        <Text style={chromeStyles.noticeText}>Invites are closed because this event has ended.</Text>
+      </View>
+    );
+  }
+
+  if (joinsLockedNotice) {
+    return (
+      <View style={chromeStyles.noticeBox}>
+        <Text style={chromeStyles.noticeText}>The host has temporarily paused new joins for this event.</Text>
+      </View>
+    );
+  }
+
+  const resolvedQr = qrPayload || `eventsync://join/${event.invite_code}`;
+  const shareMessage = webFallbackUrl
+    ? `Join "${event.title}" on EventSync! Code: ${event.invite_code} (${webFallbackUrl})`
+    : `Join "${event.title}" on EventSync! Invite code: ${event.invite_code}`;
+
+  return (
+    <View style={chromeStyles.inviteCardWrap}>
+      <View style={chromeStyles.qrBox}>
+        <QRCode value={resolvedQr} size={200} />
+      </View>
+      <Text style={chromeStyles.codeLabel}>INVITE CODE</Text>
+      <Text style={chromeStyles.codeValue}>{event.invite_code}</Text>
+      <TouchableOpacity
+        style={chromeStyles.shareBtn}
+        onPress={() => Share.share({ message: shareMessage })}
+      >
+        <Text style={chromeStyles.shareBtnText}>Share Invite Link & Code</Text>
+      </TouchableOpacity>
+    </View>
+  );
+}
+
 export const chromeStyles = StyleSheet.create({
   header: {
     flexDirection: 'row',
@@ -224,4 +276,26 @@ export const chromeStyles = StyleSheet.create({
   chipLeft: { fontSize: 10, fontWeight: '800', color: '#475569', backgroundColor: '#E2E8F0', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4 },
   chipMuted: { fontSize: 10, fontWeight: '800', color: '#B45309', backgroundColor: '#FEF3C7', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4 },
   chipBanned: { fontSize: 10, fontWeight: '800', color: '#B91C1C', backgroundColor: '#FEE2E2', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4 },
+  inviteCardWrap: { width: '100%', alignItems: 'center' },
+  qrBox: {
+    backgroundColor: '#FFFFFF',
+    padding: 18,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    marginBottom: 14,
+  },
+  codeLabel: { fontSize: 11, fontWeight: '700', color: '#64748B', letterSpacing: 1.5 },
+  codeValue: { fontSize: 30, fontWeight: '800', color: '#0F172A', letterSpacing: 4, marginBottom: 16 },
+  shareBtn: {
+    width: '100%',
+    backgroundColor: '#2563EB',
+    paddingVertical: 14,
+    borderRadius: 12,
+    alignItems: 'center',
+    marginBottom: 14,
+  },
+  shareBtnText: { color: '#FFFFFF', fontWeight: '700', fontSize: 15 },
+  noticeBox: { width: '100%', backgroundColor: '#FEF3C7', borderRadius: 10, padding: 12, marginBottom: 14 },
+  noticeText: { color: '#92400E', fontWeight: '600', fontSize: 13 },
 });

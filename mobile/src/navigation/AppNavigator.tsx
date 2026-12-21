@@ -210,7 +210,7 @@ export function AppNavigator() {
                 Open Event Manager ({guestSession.event.invite_code})
               </Text>
               <Text style={styles.btnSub}>
-                Guest: {guestSession.participant.display_name} • Gallery, Queue & Settings
+                Guest: {guestSession.participant.display_name} • Gallery, Queue, Invite & Settings
               </Text>
             </TouchableOpacity>
           )}

@@ -13,12 +13,12 @@ import {
   Modal,
   TextInput,
   ScrollView,
-  Share,
 } from 'react-native';
-import QRCode from 'react-native-qrcode-svg';
 import { eventSyncApi } from '../../services/api';
+import { useAutoRevalidate } from '../../hooks/useAutoRevalidate';
 import { AlbumMediaScreen } from '../AlbumMediaScreen';
 import {
+  EventInviteShareCard,
   EventManagerHeader,
   EventManagerSubSegment,
   EventManagerTabBar,
@@ -45,6 +45,19 @@ interface Props {
   onEventUpdated: (event: EventRecord, qr?: { qrPayload: string; webFallbackUrl: string }) => void;
 }
 
+function didHostEventChange(prev: EventRecord, next: EventRecord): boolean {
+  return (
+    prev.status !== next.status ||
+    prev.upload_phase !== next.upload_phase ||
+    prev.used_storage_bytes !== next.used_storage_bytes ||
+    prev.invite_code !== next.invite_code ||
+    Boolean(prev.joins_locked) !== Boolean(next.joins_locked) ||
+    Boolean(prev.allow_guest_view_main_gallery) !== Boolean(next.allow_guest_view_main_gallery) ||
+    Boolean(prev.allow_guest_withdraw_on_leave) !== Boolean(next.allow_guest_withdraw_on_leave) ||
+    prev.last_exported_at !== next.last_exported_at
+  );
+}
+
 export function HostEventManagerScreen({
   token,
   event: initialEvent,
@@ -61,7 +74,6 @@ export function HostEventManagerScreen({
   const [members, setMembers] = useState<EventMemberRecord[]>([]);
   const [memberFilter, setMemberFilter] = useState<MemberFilter>('all');
   const [memberSearch, setMemberSearch] = useState('');
-  const [refreshing, setRefreshing] = useState(false);
 
   // Drill-down into a single guest album
   const [openAlbum, setOpenAlbum] = useState<{ id: string; title: string } | null>(null);
@@ -81,10 +93,11 @@ export function HostEventManagerScreen({
   const isArchived = event.status === 'archived';
   const isEnded = event.status === 'ended' || isArchived;
 
-  // Store callback in a ref so parent re-renders NEVER recreate refreshData or re-trigger effects
+  // Store callback & latest event in refs so parent re-renders NEVER recreate fetchers or loop
   const onEventUpdatedRef = useRef(onEventUpdated);
   onEventUpdatedRef.current = onEventUpdated;
-  const refreshInFlightRef = useRef(false);
+  const eventRef = useRef(event);
+  eventRef.current = event;
   const isMountedRef = useRef(true);
 
   useEffect(() => {
@@ -94,13 +107,8 @@ export function HostEventManagerScreen({
     };
   }, []);
 
-  const refreshData = useCallback(
-    async ({ manual = false }: { manual?: boolean } = {}) => {
-      if (refreshInFlightRef.current) return;
-      refreshInFlightRef.current = true;
-      if (manual && isMountedRef.current) {
-        setRefreshing(true);
-      }
+  const fetchEventSnapshot = useCallback(
+    async ({ manual }: { manual: boolean }) => {
       try {
         const [albumRes, highlightRes, memberRes] = await Promise.all([
           eventSyncApi.listEventAlbums(token, event.id),
@@ -111,26 +119,29 @@ export function HostEventManagerScreen({
         setAlbums(albumRes.albums);
         setHighlights(highlightRes.media);
         setMembers(memberRes.members);
-        setEvent(albumRes.event);
-        onEventUpdatedRef.current(albumRes.event);
+        if (didHostEventChange(eventRef.current, albumRes.event)) {
+          setEvent(albumRes.event);
+          onEventUpdatedRef.current(albumRes.event);
+        }
       } catch (err: any) {
         if (manual && isMountedRef.current) {
           Alert.alert('Refresh Error', err?.message || 'Could not refresh event data.');
         }
-      } finally {
-        refreshInFlightRef.current = false;
-        if (isMountedRef.current) {
-          setRefreshing(false);
-        }
+        throw err;
       }
     },
     [token, event.id]
   );
 
-  // Initial load only; subsequent refreshes happen on explicit pull-to-refresh or mutations
-  useEffect(() => {
-    refreshData({ manual: false });
-  }, [refreshData]);
+  // Bounded foreground-aware silent auto-revalidation (12s) for Gallery & Members tabs;
+  // manual pull-to-refresh settles cleanly and silent ticks never spin RefreshControl.
+  const { refreshing, onManualRefresh, triggerSilentRefresh } = useAutoRevalidate({
+    enabled: !openAlbum && (tab === 'gallery' || tab === 'members'),
+    fetcher: fetchEventSnapshot,
+    intervalMs: 12_000,
+    maxBackoffMs: 60_000,
+    resetKey: `${token}:${event.id}`,
+  });
 
   // --- Settings actions ---
   async function handleToggleGalleryVisibility(next: boolean) {
@@ -267,7 +278,7 @@ export function HostEventManagerScreen({
       } else {
         Alert.alert('Export Manifest Ready', `${res.fileCount} files prepared for download.`);
       }
-      refreshData();
+      triggerSilentRefresh(true);
     } catch (err: any) {
       Alert.alert('Export Failed', err?.message || 'No approved media available to export.');
     } finally {
@@ -280,7 +291,7 @@ export function HostEventManagerScreen({
     try {
       await eventSyncApi.muteMemberUploads(token, event.id, member.id, !member.uploads_muted);
       setSelectedMember(null);
-      refreshData();
+      triggerSilentRefresh(true);
     } catch (err: any) {
       Alert.alert('Error', err?.message || 'Could not update mute state.');
     }
@@ -297,7 +308,7 @@ export function HostEventManagerScreen({
           onPress: async () => {
             await eventSyncApi.removeMember(token, event.id, member.id, { mediaAction: 'keep' });
             setSelectedMember(null);
-            refreshData();
+            triggerSilentRefresh(true);
           },
         },
         {
@@ -306,7 +317,7 @@ export function HostEventManagerScreen({
           onPress: async () => {
             await eventSyncApi.removeMember(token, event.id, member.id, { mediaAction: 'delete' });
             setSelectedMember(null);
-            refreshData();
+            triggerSilentRefresh(true);
           },
         },
       ]
@@ -324,7 +335,7 @@ export function HostEventManagerScreen({
       setSelectedMember(null);
       setBanReason('');
       setBanMediaAction('keep');
-      refreshData();
+      triggerSilentRefresh(true);
     } catch (err: any) {
       Alert.alert('Ban Failed', err?.message || 'Could not ban member.');
     }
@@ -334,7 +345,7 @@ export function HostEventManagerScreen({
     try {
       await eventSyncApi.unbanMember(token, event.id, member.id);
       setSelectedMember(null);
-      refreshData();
+      triggerSilentRefresh(true);
     } catch (err: any) {
       Alert.alert('Unban Failed', err?.message || 'Could not unban member.');
     }
@@ -351,7 +362,7 @@ export function HostEventManagerScreen({
         isArchived={isArchived}
         onBack={() => {
           setOpenAlbum(null);
-          refreshData();
+          triggerSilentRefresh(true);
         }}
       />
     );
@@ -409,7 +420,7 @@ export function HostEventManagerScreen({
               keyExtractor={(a) => a.id}
               contentContainerStyle={{ padding: 14 }}
               refreshControl={
-                <RefreshControl refreshing={refreshing} onRefresh={() => refreshData({ manual: true })} />
+                <RefreshControl refreshing={refreshing} onRefresh={onManualRefresh} />
               }
               ListEmptyComponent={
                 <Text style={styles.empty}>No guests have joined yet. Open the Invite tab to share the QR code.</Text>
@@ -431,7 +442,7 @@ export function HostEventManagerScreen({
               contentContainerStyle={{ padding: 14 }}
               columnWrapperStyle={{ gap: 10, marginBottom: 10 }}
               refreshControl={
-                <RefreshControl refreshing={refreshing} onRefresh={() => refreshData({ manual: true })} />
+                <RefreshControl refreshing={refreshing} onRefresh={onManualRefresh} />
               }
               ListEmptyComponent={
                 <Text style={styles.empty}>
@@ -453,7 +464,7 @@ export function HostEventManagerScreen({
                       <TouchableOpacity
                         onPress={async () => {
                           await eventSyncApi.setMediaFeatured(token, event.id, item.id, false);
-                          refreshData();
+                          triggerSilentRefresh(true);
                         }}
                       >
                         <Text style={styles.removeLink}>Remove</Text>
@@ -502,7 +513,7 @@ export function HostEventManagerScreen({
             keyExtractor={(m) => m.id}
             contentContainerStyle={{ padding: 14 }}
             refreshControl={
-              <RefreshControl refreshing={refreshing} onRefresh={() => refreshData({ manual: true })} />
+              <RefreshControl refreshing={refreshing} onRefresh={onManualRefresh} />
             }
             ListEmptyComponent={<Text style={styles.empty}>No members match this filter.</Text>}
             renderItem={({ item }) => (
@@ -533,32 +544,17 @@ export function HostEventManagerScreen({
         </View>
       )}
 
-      {/* TAB 3: INVITE (QR Code, Share, Lock Joins, Regenerate Code) */}
+      {/* TAB 3: INVITE (Shared QR Card + Host-only Lock Joins & Regenerate Code) */}
       {tab === 'invite' && (
         <ScrollView contentContainerStyle={styles.inviteContainer}>
-          {isEnded ? (
-            <View style={styles.endedNotice}>
-              <Text style={styles.endedNoticeText}>Invites are closed because this event has ended.</Text>
-            </View>
-          ) : (
+          <EventInviteShareCard
+            event={event}
+            qrPayload={qrPayload}
+            webFallbackUrl={webFallbackUrl}
+            isEnded={isEnded}
+          />
+          {!isEnded && (
             <>
-              <View style={styles.qrBox}>
-                <QRCode value={qrPayload || `eventsync://join/${event.invite_code}`} size={200} />
-              </View>
-              <Text style={styles.codeLabel}>INVITE CODE</Text>
-              <Text style={styles.codeValue}>{event.invite_code}</Text>
-
-              <TouchableOpacity
-                style={styles.primaryBtn}
-                onPress={() =>
-                  Share.share({
-                    message: `Join "${event.title}" on EventSync! Code: ${event.invite_code} (${webFallbackUrl})`,
-                  })
-                }
-              >
-                <Text style={styles.primaryBtnText}>Share Invite Link & Code</Text>
-              </TouchableOpacity>
-
               <View style={styles.settingCard}>
                 <View style={{ flex: 1, paddingRight: 10 }}>
                   <Text style={styles.settingTitle}>Lock new joins</Text>

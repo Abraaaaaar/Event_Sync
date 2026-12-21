@@ -27,7 +27,9 @@ import {
   updateActiveSyncSession,
 } from '../../services/foregroundSyncService';
 import { executeGuestLeave } from '../../services/sessionLifecycle';
+import { useAutoRevalidate } from '../../hooks/useAutoRevalidate';
 import {
+  EventInviteShareCard,
   EventManagerHeader,
   EventManagerSubSegment,
   EventManagerTabBar,
@@ -43,7 +45,7 @@ import type {
   UploadQueueItem,
 } from '../../types';
 
-type GuestManagerTab = 'gallery' | 'queue' | 'settings';
+type GuestManagerTab = 'gallery' | 'queue' | 'invite' | 'settings';
 type GuestGallerySub = 'my_album' | 'event_gallery';
 
 interface Props {
@@ -58,6 +60,8 @@ function didSessionMetadataChange(prev: GuestSession, next: GuestSession): boole
     prev.event.status !== next.event.status ||
     prev.event.upload_phase !== next.event.upload_phase ||
     prev.event.effective_end !== next.event.effective_end ||
+    prev.event.invite_code !== next.event.invite_code ||
+    Boolean(prev.event.joins_locked) !== Boolean(next.event.joins_locked) ||
     Boolean(prev.event.allow_guest_view_main_gallery) !== Boolean(next.event.allow_guest_view_main_gallery) ||
     Boolean(prev.event.allow_guest_withdraw_on_leave) !== Boolean(next.event.allow_guest_withdraw_on_leave) ||
     Boolean(prev.member?.uploads_muted) !== Boolean(next.member?.uploads_muted) ||
@@ -85,7 +89,6 @@ export function GuestEventHomeScreen({
 
   const [albums, setAlbums] = useState<GuestAlbumSummary[]>([]);
   const [highlights, setHighlights] = useState<MediaAsset[]>([]);
-  const [galleryRefreshing, setGalleryRefreshing] = useState(false);
   const [viewingAlbum, setViewingAlbum] = useState<{ id: string; title: string } | null>(null);
 
   const [leaveModalOpen, setLeaveModalOpen] = useState(false);
@@ -101,7 +104,6 @@ export function GuestEventHomeScreen({
   onSessionRevokedRef.current = onSessionRevoked;
   const isMountedRef = useRef(true);
   const meInFlightRef = useRef(false);
-  const galleryInFlightRef = useRef(false);
 
   const token = session.token;
   const eventId = session.event.id;
@@ -191,11 +193,9 @@ export function GuestEventHomeScreen({
     return () => clearInterval(timer);
   }, [syncSessionState]);
 
-  const loadEventGallery = useCallback(
-    async ({ manual = false }: { manual?: boolean } = {}) => {
-      if (!allowMainGallery || galleryInFlightRef.current) return;
-      galleryInFlightRef.current = true;
-      if (manual && isMountedRef.current) setGalleryRefreshing(true);
+  const fetchEventGallery = useCallback(
+    async ({ manual }: { manual: boolean }) => {
+      if (!allowMainGallery) return;
       try {
         const [albumRes, hiRes] = await Promise.all([
           eventSyncApi.listEventAlbums(token, eventId),
@@ -224,20 +224,32 @@ export function GuestEventHomeScreen({
         if (manual && isMountedRef.current) {
           Alert.alert('Refresh Error', err?.message || 'Could not load Event Gallery.');
         }
-      } finally {
-        galleryInFlightRef.current = false;
-        if (isMountedRef.current) setGalleryRefreshing(false);
+        throw err;
       }
     },
     [allowMainGallery, token, eventId, syncSessionState]
   );
 
-  // Load Event Gallery once when switching into it; subsequent loads happen on pull-to-refresh
+  // Bounded foreground-aware silent auto-revalidation (12s) for Guest Event Gallery
+  const {
+    refreshing: galleryRefreshing,
+    onManualRefresh: onManualGalleryRefresh,
+  } = useAutoRevalidate({
+    enabled: tab === 'gallery' && gallerySub === 'event_gallery' && allowMainGallery && !viewingAlbum,
+    fetcher: fetchEventGallery,
+    intervalMs: 12_000,
+    maxBackoffMs: 60_000,
+    resetKey: `${token}:${eventId}:${allowMainGallery ? 'shared' : 'private'}`,
+  });
+
+  // Immediately refresh /me album counters whenever a local upload finishes
+  const prevCompletedCountRef = useRef(-1);
   useEffect(() => {
-    if (tab === 'gallery' && gallerySub === 'event_gallery' && allowMainGallery) {
-      loadEventGallery({ manual: false });
+    if (prevCompletedCountRef.current >= 0 && completedCount > prevCompletedCountRef.current) {
+      syncSessionState();
     }
-  }, [tab, gallerySub, allowMainGallery, loadEventGallery]);
+    prevCompletedCountRef.current = completedCount;
+  }, [completedCount, syncSessionState]);
 
   async function handleManualScan() {
     if (isClosed) {
@@ -331,13 +343,15 @@ export function GuestEventHomeScreen({
         event={session.event}
         subtitle={`Guest: ${session.participant.display_name} • ${uploadedCount} synced • ${pendingCount} pending`}
         rightChipLabel={session.event.invite_code}
+        onPressRightChip={() => setTab('invite')}
       />
 
-      {/* Unified Top Underline Tab Bar — strictly guest-authorized sections */}
+      {/* Unified Top Underline Tab Bar — strictly guest-authorized sections (no Members/host mutations) */}
       <EventManagerTabBar
         tabs={[
           { key: 'gallery', label: 'Gallery' },
           { key: 'queue', label: `Queue (${queue.length})` },
+          { key: 'invite', label: 'Invite' },
           { key: 'settings', label: 'Settings' },
         ]}
         activeTab={tab}
@@ -401,7 +415,7 @@ export function GuestEventHomeScreen({
               keyExtractor={(a) => a.id}
               contentContainerStyle={{ padding: 14 }}
               refreshControl={
-                <RefreshControl refreshing={galleryRefreshing} onRefresh={() => loadEventGallery({ manual: true })} />
+                <RefreshControl refreshing={galleryRefreshing} onRefresh={onManualGalleryRefresh} />
               }
               ListHeaderComponent={
                 highlights.length > 0 ? (
@@ -452,7 +466,23 @@ export function GuestEventHomeScreen({
       {/* TAB 2: QUEUE */}
       {tab === 'queue' && <GuestUploadQueueScreen session={session} onSyncRoll={handleManualScan} />}
 
-      {/* TAB 3: SETTINGS (Mirrors Host Settings Card Layout — strictly guest controls) */}
+      {/* TAB 3: INVITE (Read-only QR & Share for guests — zero host controls) */}
+      {tab === 'invite' && (
+        <ScrollView contentContainerStyle={styles.inviteContainer}>
+          <EventInviteShareCard
+            event={session.event}
+            isEnded={isClosed || session.event.status === 'ended'}
+            joinsLockedNotice={Boolean(session.event.joins_locked)}
+          />
+          {!isClosed && session.event.status !== 'ended' && !session.event.joins_locked && (
+            <Text style={styles.inviteHint}>
+              Other guests can scan this QR code or enter the invite code to join this event.
+            </Text>
+          )}
+        </ScrollView>
+      )}
+
+      {/* TAB 4: SETTINGS (Mirrors Host Settings Card Layout — strictly guest controls) */}
       {tab === 'settings' && (
         <ScrollView contentContainerStyle={styles.settingsContainer}>
           <View style={styles.windowBox}>
@@ -589,6 +619,8 @@ const styles = StyleSheet.create({
   hiImg: { width: 110, height: 110, borderRadius: 10, backgroundColor: '#CBD5E1' },
   hiAuthor: { fontSize: 11, color: '#475569', marginTop: 4, fontWeight: '600' },
   empty: { textAlign: 'center', color: '#64748B', marginTop: 40, fontSize: 14 },
+  inviteContainer: { padding: 20, alignItems: 'center' },
+  inviteHint: { fontSize: 13, color: '#64748B', textAlign: 'center', lineHeight: 19, marginTop: 4 },
   settingsContainer: { padding: 16 },
   windowBox: {
     backgroundColor: '#EFF6FF',

@@ -11,6 +11,8 @@ import {
   Modal,
 } from 'react-native';
 import { ApiError, eventSyncApi } from '../services/api';
+import { mobileSyncEngine } from '../services/mediaWatcher';
+import { useAutoRevalidate } from '../hooks/useAutoRevalidate';
 import type { MediaAsset } from '../types';
 
 interface Props {
@@ -37,12 +39,10 @@ export function AlbumMediaScreen({
   onGalleryRestricted,
 }: Props) {
   const [media, setMedia] = useState<MediaAsset[]>([]);
-  const [refreshing, setRefreshing] = useState(false);
   const [selectedItem, setSelectedItem] = useState<MediaAsset | null>(null);
 
   const onGalleryRestrictedRef = useRef(onGalleryRestricted);
   onGalleryRestrictedRef.current = onGalleryRestricted;
-  const inFlightRef = useRef(false);
   const isMountedRef = useRef(true);
 
   useEffect(() => {
@@ -52,11 +52,8 @@ export function AlbumMediaScreen({
     };
   }, []);
 
-  const loadMedia = useCallback(
-    async (showSpinner = false) => {
-      if (inFlightRef.current) return;
-      inFlightRef.current = true;
-      if (showSpinner && isMountedRef.current) setRefreshing(true);
+  const fetchMedia = useCallback(
+    async ({ manual }: { manual: boolean }) => {
       try {
         if (mode === 'guest_own') {
           const res = await eventSyncApi.getMyAlbum(token);
@@ -70,20 +67,37 @@ export function AlbumMediaScreen({
           onGalleryRestrictedRef.current?.();
           return;
         }
-        if (showSpinner && isMountedRef.current) {
+        if (manual && isMountedRef.current) {
           Alert.alert('Load Error', err?.message || 'Could not load album media.');
         }
-      } finally {
-        inFlightRef.current = false;
-        if (isMountedRef.current) setRefreshing(false);
+        throw err;
       }
     },
     [token, eventId, albumId, mode]
   );
 
+  const { refreshing, onManualRefresh, triggerSilentRefresh } = useAutoRevalidate({
+    enabled: true,
+    fetcher: fetchMedia,
+    intervalMs: 12_000,
+    maxBackoffMs: 60_000,
+    resetKey: `${token}:${eventId}:${albumId || mode}`,
+  });
+
+  // Event-driven invalidation: immediately refresh My Album when a local upload completes
+  const prevCompletedRef = useRef(-1);
   useEffect(() => {
-    loadMedia(false);
-  }, [loadMedia]);
+    if (mode !== 'guest_own') return;
+    return mobileSyncEngine.subscribe((q) => {
+      const done = q.filter(
+        (item) => item.eventId === eventId && (item.status === 'completed' || item.status === 'duplicate')
+      ).length;
+      if (prevCompletedRef.current >= 0 && done > prevCompletedRef.current) {
+        triggerSilentRefresh(true);
+      }
+      prevCompletedRef.current = done;
+    });
+  }, [mode, eventId, triggerSilentRefresh]);
 
   async function handleToggleFeature(item: MediaAsset) {
     try {
@@ -161,7 +175,7 @@ export function AlbumMediaScreen({
         keyExtractor={(item) => item.id}
         numColumns={3}
         columnWrapperStyle={styles.gridRow}
-        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => loadMedia(true)} />}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onManualRefresh} />}
         ListEmptyComponent={<Text style={styles.empty}>No media in this album yet.</Text>}
         renderItem={({ item }) => {
           const isHidden = item.moderation_status === 'hidden';

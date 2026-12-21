@@ -11,7 +11,6 @@ export function buildNotificationSignature(payload) {
   return [
     String(payload.eventTitle || ''),
     Boolean(payload.syncPaused) ? '1' : '0',
-    Number(payload.pendingCount || 0),
     String(payload.statusText || ''),
   ].join('|');
 }
