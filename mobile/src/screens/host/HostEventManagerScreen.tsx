@@ -315,7 +315,13 @@ export function HostEventManagerScreen({
           text: 'Remove & Delete Photos',
           style: 'destructive',
           onPress: async () => {
-            await eventSyncApi.removeMember(token, event.id, member.id, { mediaAction: 'delete' });
+            try {
+              const result = await eventSyncApi.removeMember(token, event.id, member.id, { mediaAction: 'delete' });
+              if (result.cleanupFailedCount) Alert.alert('Removal incomplete', 'Some stored copies could not be deleted.');
+            } catch {
+              Alert.alert('Could not confirm removal', 'Refresh the member list before trying again.');
+              return;
+            }
             setSelectedMember(null);
             triggerSilentRefresh(true);
           },
@@ -327,10 +333,11 @@ export function HostEventManagerScreen({
   async function handleConfirmBan() {
     if (!selectedMember) return;
     try {
-      await eventSyncApi.banMember(token, event.id, selectedMember.id, {
+      const result = await eventSyncApi.banMember(token, event.id, selectedMember.id, {
         mediaAction: banMediaAction,
         reason: banReason.trim() || undefined,
       });
+      if (result.cleanupFailedCount) Alert.alert('Removal incomplete', 'Some stored copies could not be deleted.');
       setBanConfirmOpen(false);
       setSelectedMember(null);
       setBanReason('');

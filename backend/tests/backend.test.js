@@ -1,3 +1,4 @@
+import { createHostAuth } from '../src/services/hostAuth.js';
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -121,7 +122,7 @@ describe('End-to-End Backend API: Lifecycle, Privacy, Albums & Event Manager', (
     return { status: res.status, json };
   }
 
-  async function uploadPhoto(guestToken, label, capturedAtIso) {
+  async function uploadPhoto(guestToken, label, capturedAtIso, beforeConfirm) {
     const bytes = Buffer.from(`FAKE_JPEG_${label}_${Math.random()}`);
     const sha256Hash = crypto.createHash('sha256').update(bytes).digest('hex');
     const pre = await api('/media/presign', {
@@ -142,6 +143,7 @@ describe('End-to-End Backend API: Lifecycle, Privacy, Albums & Event Manager', (
       body: bytes,
     });
     assert.equal(putRes.status, 200);
+    await beforeConfirm?.();
     const conf = await api('/media/confirm', {
       method: 'POST',
       token: guestToken,
@@ -166,7 +168,16 @@ describe('End-to-End Backend API: Lifecycle, Privacy, Albums & Event Manager', (
     const { port } = server.address();
     baseUrl = `http://127.0.0.1:${port}`;
     config.publicApiBaseUrl = baseUrl;
-    var handler = createApp({ config, nowFn: () => new Date(fakeNowMs) });
+    const hostAuth = createHostAuth({ googleWebClientId: 'mock' }, {
+      async verifyIdToken({ idToken }) {
+        if (!idToken.endsWith('@eventsync.dev')) throw new Error('invalid');
+        return { getPayload: () => ({
+          iss: 'https://accounts.google.com', aud: 'mock', exp: Date.now() / 1000 + 300,
+          sub: idToken, email: idToken.replace(/^second-/, ''), email_verified: true,
+        }) };
+      },
+    });
+    var handler = createApp({ config, hostAuth, nowFn: () => new Date(fakeNowMs) });
   });
 
   after(async () => {
@@ -174,10 +185,41 @@ describe('End-to-End Backend API: Lifecycle, Privacy, Albums & Event Manager', (
     if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  it('does not transfer an existing host to a different Google subject with the same email', async () => {
+    const login = idToken => api('/auth/host/google', { method: 'POST', body: { idToken } });
+    const first = await login('original@eventsync.dev');
+    assert.equal(first.status, 200);
+    const conflict = await login('second-original@eventsync.dev');
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.json.token, undefined);
+    assert.equal((await login('original@eventsync.dev')).json.host.id, first.json.host.id);
+  });
+
+  it('requires verified Google identity and revokes the host bearer on logout', async () => {
+    const post = (path, body, token) => api('/auth/host' + path, { method: 'POST', body, token });
+    const body = { email: 'owner@example.org' };
+    assert.equal((await post('', body)).status, 404);
+    assert.equal((await post('/request', body)).status, 404);
+    assert.equal((await post('/verify', body)).status, 404);
+    assert.equal((await post('/google', body)).status, 401);
+    assert.equal((await post('/google', { ...body, idToken: 'invalid' })).status, 401);
+    const { json } = await post('/google', { ...body, idToken: 'test@eventsync.dev' });
+    assert.equal(json.host.email, 'test@eventsync.dev');
+    assert.match(json.token, /^hs_/);
+    assert.equal(json.access_token, undefined);
+    const refreshed = await post('/refresh', {}, json.refreshToken);
+    assert.equal(refreshed.status, 200);
+    assert.equal((await post('/refresh', {}, json.refreshToken)).status, 401);
+    assert.equal((await api('/events', { method: 'POST', token: json.token, body: {} })).status, 401);
+    assert.equal((await post('/logout', {}, refreshed.json.token)).status, 200);
+    assert.equal((await post('/refresh', {}, refreshed.json.refreshToken)).status, 401);
+    assert.equal((await api('/events', { method: 'POST', token: json.token, body: {} })).status, 401);
+  });
+
   it('requires explicit allowGuestViewMainGallery, enforces album isolation & gallery visibility, and exports foldered ZIP', async () => {
-    const { json: hostAuth } = await api('/auth/host', {
+    const { json: hostAuth } = await api('/auth/host/google', {
       method: 'POST',
-      body: { email: 'host@eventsync.dev', displayName: 'Maya' },
+      body: { idToken: 'host@eventsync.dev', displayName: 'Maya' },
     });
     const hostToken = hostAuth.token;
 
@@ -324,12 +366,26 @@ describe('End-to-End Backend API: Lifecycle, Privacy, Albums & Event Manager', (
     assert.equal(exp.json.fileCount, 1);
     const zipBuf = Buffer.from(await (await fetch(exp.json.downloadUrl)).arrayBuffer());
     assert.equal(zipBuf.readUInt32LE(0), 0x04034b50);
+    assert.equal(zipBuf.length, exp.json.zipSizeBytes);
+    assert.ok(zipBuf.includes(upA.bytes));
+    const previewPath = '/events/' + event.id + '/end-preview';
+    const last = (await api(previewPath, { token: hostToken })).json.lastExportedAt;
+    assert.ok(last);
+    fakeNowMs += 1000;
+    const original = path.join(tmpDir, upA.conf.json.asset.storage_key);
+    fs.renameSync(original, original + '.missing');
+    const incomplete = await api('/events/' + event.id + '/export', {
+      method: 'POST', token: hostToken, body: { scope: 'all' },
+    });
+    assert.equal(incomplete.status, 409);
+    assert.equal(incomplete.json.code, 'EXPORT_INCOMPLETE');
+    assert.equal((await api(previewPath, { token: hostToken })).json.lastExportedAt, last);
   });
 
   it('enforces Guest Leave Event revocation, retention rules, idempotency, and rejoin capture floor', async () => {
-    const { json: hostAuth } = await api('/auth/host', {
+    const { json: hostAuth } = await api('/auth/host/google', {
       method: 'POST',
-      body: { email: 'leavehost@eventsync.dev', displayName: 'Host' },
+      body: { idToken: 'leavehost@eventsync.dev', displayName: 'Host' },
     });
     const hostToken = hostAuth.token;
     const { json: created } = await api('/events', {
@@ -424,9 +480,9 @@ describe('End-to-End Backend API: Lifecycle, Privacy, Albums & Event Manager', (
   });
 
   it('enforces Event Manager member moderation (Mute, Remove, Ban, Unban) and Invite Lock/Rotate', async () => {
-    const { json: hostAuth } = await api('/auth/host', {
+    const { json: hostAuth } = await api('/auth/host/google', {
       method: 'POST',
-      body: { email: 'mgr@eventsync.dev', displayName: 'Manager' },
+      body: { idToken: 'mgr@eventsync.dev', displayName: 'Manager' },
     });
     const hostToken = hostAuth.token;
     const { json: created } = await api('/events', {
@@ -447,7 +503,24 @@ describe('End-to-End Backend API: Lifecycle, Privacy, Albums & Event Manager', (
     });
     const memberId = join.json.member.id;
     const guestToken = join.json.token;
-    await uploadPhoto(guestToken, 'ok1');
+    for (const capturedAt of [undefined, null, '', 'invalid', 123]) {
+      const invalid = await api('/media/presign', {
+        method: 'POST', token: guestToken, body: { capturedAt },
+      });
+      assert.equal(invalid.status, 400);
+      assert.equal(invalid.json.code, 'INVALID_CAPTURED_AT');
+    }
+    const setMute = uploadsMuted => api(`/events/${event.id}/members/${memberId}/mute`, {
+      method: 'PATCH', token: hostToken, body: { uploadsMuted },
+    });
+    const attempt = await uploadPhoto(guestToken, 'ok1', undefined, () => setMute(true));
+    assert.equal(attempt.conf.status, 403);
+    assert.equal(attempt.conf.json.code, 'MEMBER_UPLOAD_MUTED');
+    await setMute(false);
+    const retry = await api('/media/confirm', {
+      method: 'POST', token: guestToken, body: { mediaId: attempt.pre.json.mediaId },
+    });
+    assert.equal(retry.status, 200);
 
     // Host lists members
     const listRes = await api(`/events/${event.id}/members`, { token: hostToken });
@@ -534,9 +607,9 @@ describe('End-to-End Backend API: Lifecycle, Privacy, Albums & Event Manager', (
   });
 
   it('enforces Host End Event (flush vs hard cutoff), confirm grace window, and Archive', async () => {
-    const { json: hostAuth } = await api('/auth/host', {
+    const { json: hostAuth } = await api('/auth/host/google', {
       method: 'POST',
-      body: { email: 'endhost@eventsync.dev', displayName: 'EndHost' },
+      body: { idToken: 'endhost@eventsync.dev', displayName: 'EndHost' },
     });
     const hostToken = hostAuth.token;
     const { json: created } = await api('/events', {

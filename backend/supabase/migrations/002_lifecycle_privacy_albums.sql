@@ -2,7 +2,7 @@
 -- Lifecycle (Leave / End / Archive), Main Gallery Visibility, Per-Guest Albums,
 -- and Event Manager Member Moderation (Ban / Unban / Remove / Mute / Invite Lock)
 
-ALTER TYPE public.upload_status ADD VALUE IF NOT EXISTS 'cancelled';
+-- Requires committed 001, including the cancelled enum label.
 
 -- ============================================================================
 -- 1. RENAME PARTICIPANTS -> MEMBERS
@@ -102,13 +102,13 @@ CREATE TABLE IF NOT EXISTS public.guest_albums (
 
 CREATE INDEX IF NOT EXISTS idx_albums_event ON public.guest_albums(event_id, last_upload_at DESC);
 
-CREATE OR REPLACE FUNCTION public.provision_guest_album() RETURNS trigger AS $$
+CREATE OR REPLACE FUNCTION public.provision_guest_album() RETURNS trigger SET search_path = pg_catalog, public AS $$
 BEGIN
   INSERT INTO public.guest_albums (event_id, member_id, display_label)
   VALUES (NEW.event_id, NEW.id, NEW.display_name)
   ON CONFLICT (member_id) DO NOTHING;
   RETURN NEW;
-END $$ LANGUAGE plpgsql;
+END; $$ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS trg_provision_guest_album ON public.event_members;
 CREATE TRIGGER trg_provision_guest_album
@@ -123,6 +123,7 @@ INSERT INTO public.guest_albums (event_id, member_id, display_label)
 -- 5. MEDIA ASSETS (ALBUM ISOLATION, HIGHLIGHTS, CANCELLATION)
 -- ============================================================================
 ALTER TABLE public.media_assets
+  ADD COLUMN IF NOT EXISTS cleanup_due_at TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS guest_album_id UUID,
   ADD COLUMN IF NOT EXISTS presigned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   ADD COLUMN IF NOT EXISTS featured_at TIMESTAMPTZ,
@@ -152,7 +153,7 @@ ALTER TABLE public.media_assets ADD CONSTRAINT media_featured_only_when_visible
 ALTER TABLE public.media_assets DROP CONSTRAINT IF EXISTS unique_event_media_hash;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_media_live_hash ON public.media_assets(event_id, sha256_hash)
   WHERE moderation_status NOT IN ('deleted', 'withdrawn')
-    AND upload_status::text NOT IN ('cancelled', 'deleted');
+    AND upload_status NOT IN ('cancelled', 'deleted');
 
 CREATE INDEX IF NOT EXISTS idx_media_album
   ON public.media_assets(guest_album_id, upload_status, moderation_status, captured_at DESC);
@@ -167,7 +168,7 @@ ALTER TABLE public.guest_albums ADD CONSTRAINT fk_album_cover
 -- 6. LIFECYCLE FUNCTIONS, TRIGGERS & ATOMIC COUNTERS
 -- ============================================================================
 CREATE OR REPLACE FUNCTION public.event_upload_phase(e public.events, at TIMESTAMPTZ DEFAULT NOW())
-RETURNS TEXT LANGUAGE sql STABLE AS $$
+RETURNS TEXT LANGUAGE sql STABLE SET search_path = pg_catalog, public AS $$
   SELECT CASE
     WHEN e.status = 'archived' THEN 'archived'
     WHEN at < e.starts_at THEN 'not_started'
@@ -177,7 +178,7 @@ RETURNS TEXT LANGUAGE sql STABLE AS $$
   END
 $$;
 
-CREATE OR REPLACE FUNCTION public.enforce_media_insert() RETURNS trigger AS $$
+CREATE OR REPLACE FUNCTION public.enforce_media_insert() RETURNS trigger SET search_path = pg_catalog, public AS $$
 DECLARE
   e public.events;
   m public.event_members;
@@ -194,6 +195,9 @@ BEGIN
   phase := public.event_upload_phase(e);
   IF phase NOT IN ('open', 'flush') THEN RAISE EXCEPTION 'EVENT_ENDED' USING ERRCODE = 'P0001'; END IF;
 
+  IF NEW.captured_at < e.starts_at THEN
+    RAISE EXCEPTION 'BEFORE_EVENT_WINDOW' USING ERRCODE = 'P0001';
+  END IF;
   eff_end := LEAST(e.ends_at, COALESCE(e.ended_at, e.ends_at)) + INTERVAL '120 seconds';
   IF NEW.captured_at > eff_end THEN RAISE EXCEPTION 'CAPTURED_AFTER_EVENT_END' USING ERRCODE = 'P0001'; END IF;
   IF m.capture_floor_at IS NOT NULL AND NEW.captured_at < m.capture_floor_at THEN
@@ -203,25 +207,29 @@ BEGIN
   SELECT id INTO NEW.guest_album_id FROM public.guest_albums WHERE member_id = NEW.member_id;
   NEW.presigned_at := NOW();
   RETURN NEW;
-END $$ LANGUAGE plpgsql;
+END; $$ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS trg_enforce_media_insert ON public.media_assets;
 CREATE TRIGGER trg_enforce_media_insert
   BEFORE INSERT ON public.media_assets
   FOR EACH ROW EXECUTE FUNCTION public.enforce_media_insert();
 
-CREATE OR REPLACE FUNCTION public.enforce_media_confirm() RETURNS trigger AS $$
+CREATE OR REPLACE FUNCTION public.enforce_media_confirm() RETURNS trigger SET search_path = pg_catalog, public AS $$
 DECLARE
   e public.events;
   m public.event_members;
   flush_deadline TIMESTAMPTZ;
 BEGIN
   IF NEW.upload_status = 'completed' AND OLD.upload_status <> 'completed' THEN
-    IF OLD.upload_status::text NOT IN ('presigned', 'uploading') THEN
+    IF OLD.upload_status NOT IN ('presigned', 'uploading') THEN
       RAISE EXCEPTION 'INVALID_STATE_TRANSITION' USING ERRCODE = 'P0001';
     END IF;
-    SELECT * INTO e FROM public.events WHERE id = NEW.event_id FOR SHARE;
+    SELECT * INTO e FROM public.events WHERE id = NEW.event_id FOR UPDATE;
     SELECT * INTO m FROM public.event_members WHERE id = NEW.member_id FOR SHARE;
+    IF m.uploads_muted THEN RAISE EXCEPTION 'MEMBER_UPLOAD_MUTED'; END IF;
+    IF e.used_storage_bytes + NEW.size_bytes > e.max_storage_bytes THEN
+      RAISE EXCEPTION 'EVENT_QUOTA_EXCEEDED';
+    END IF;
     IF m.status = 'banned' THEN RAISE EXCEPTION 'MEMBER_BANNED' USING ERRCODE = 'P0001'; END IF;
     IF m.status <> 'active' THEN RAISE EXCEPTION 'MEMBERSHIP_REVOKED' USING ERRCODE = 'P0001'; END IF;
     IF e.status = 'archived' THEN RAISE EXCEPTION 'EVENT_ARCHIVED' USING ERRCODE = 'P0001'; END IF;
@@ -232,7 +240,7 @@ BEGIN
     END IF;
   END IF;
   RETURN NEW;
-END $$ LANGUAGE plpgsql;
+END; $$ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS trg_enforce_media_confirm ON public.media_assets;
 CREATE TRIGGER trg_enforce_media_confirm
@@ -240,7 +248,7 @@ CREATE TRIGGER trg_enforce_media_confirm
   FOR EACH ROW EXECUTE FUNCTION public.enforce_media_confirm();
 
 -- Atomic delta counters for events.used_storage_bytes and guest_albums
-CREATE OR REPLACE FUNCTION public.apply_media_counters() RETURNS trigger AS $$
+CREATE OR REPLACE FUNCTION public.apply_media_counters() RETURNS trigger SET search_path = pg_catalog, public AS $$
 DECLARE
   was_counted BOOLEAN := FALSE;
   is_counted BOOLEAN := FALSE;
@@ -275,7 +283,7 @@ BEGIN
       WHERE id = NEW.guest_album_id;
   END IF;
   RETURN NEW;
-END $$ LANGUAGE plpgsql;
+END; $$ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS trg_apply_media_counters ON public.media_assets;
 CREATE TRIGGER trg_apply_media_counters
@@ -286,7 +294,7 @@ CREATE TRIGGER trg_apply_media_counters
 -- 7. GALLERY VISIBILITY POLICY & RLS
 -- ============================================================================
 CREATE OR REPLACE FUNCTION public.can_view_main_gallery(p_member UUID, p_event UUID)
-RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER AS $$
+RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, public AS $$
   SELECT EXISTS (
     SELECT 1
     FROM public.event_members m
@@ -324,3 +332,107 @@ CREATE POLICY "media_guest_select" ON public.media_assets
       AND public.can_view_main_gallery((auth.jwt() ->> 'member_id')::uuid, event_id)
     )
   );
+
+-- Backend-only transaction for leave and host moderation. Lock the event first
+-- so policy, cancellation, counters and session revocation commit together.
+CREATE FUNCTION public.change_membership(
+  p_event uuid, p_member uuid, p_action text, p_media text,
+  p_host uuid, p_version integer, p_muted boolean, p_reason text
+) RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $$
+DECLARE
+  e public.events;
+  m public.event_members;
+  keys text[] := '{}';
+  cancelled_count integer := 0;
+  retained_count integer := 0;
+BEGIN
+  SELECT * INTO e FROM public.events WHERE id=p_event FOR UPDATE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'EVENT_NOT_FOUND'; END IF;
+  SELECT * INTO m FROM public.event_members WHERE event_id=p_event AND id=p_member FOR UPDATE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'MEMBERSHIP_REVOKED'; END IF;
+  IF p_action='leave' THEN
+    IF m.session_version IS DISTINCT FROM p_version OR m.status <> 'active' THEN
+      RAISE EXCEPTION 'SESSION_REVOKED';
+    END IF;
+    IF p_media='withdraw' AND (NOT e.allow_guest_withdraw_on_leave OR
+        public.event_upload_phase(e) NOT IN ('open','flush')) THEN
+      RAISE EXCEPTION 'WITHDRAW_NOT_ALLOWED';
+    END IF;
+    IF p_media NOT IN ('keep','withdraw') THEN RAISE EXCEPTION 'INVALID_STATE_TRANSITION'; END IF;
+  ELSE
+    IF e.host_id IS DISTINCT FROM p_host THEN RAISE EXCEPTION 'FORBIDDEN'; END IF;
+    IF e.status='archived' THEN RAISE EXCEPTION 'EVENT_ARCHIVED'; END IF;
+    IF p_media NOT IN ('keep','hide','delete') THEN RAISE EXCEPTION 'INVALID_STATE_TRANSITION'; END IF;
+  END IF;
+  IF p_action='mute' THEN
+    UPDATE public.event_members SET uploads_muted=p_muted WHERE id=p_member RETURNING * INTO m;
+  ELSIF p_action='unban' THEN
+    IF m.status='banned' THEN
+      UPDATE public.event_members SET status='left', banned_at=NULL, banned_by=NULL,
+        ban_reason=NULL, left_at=now(), session_version=session_version+1
+        WHERE id=p_member RETURNING * INTO m;
+    END IF;
+  ELSIF p_action IN ('leave','ban','remove') THEN
+    IF m.status='banned' AND p_action='remove' THEN RAISE EXCEPTION 'MEMBER_BANNED'; END IF;
+    UPDATE public.media_assets SET upload_status='cancelled',
+      cancelled_reason=CASE WHEN p_action='ban' THEN 'member_banned' ELSE 'member_left' END
+      WHERE member_id=p_member AND event_id=p_event AND upload_status IN ('presigned','uploading');
+    GET DIAGNOSTICS cancelled_count = ROW_COUNT;
+    IF p_media='hide' THEN
+      UPDATE public.media_assets SET moderation_status='hidden', featured_at=NULL, featured_by=NULL
+        WHERE member_id=p_member AND upload_status='completed' AND moderation_status='approved';
+    ELSIF p_media IN ('withdraw','delete') THEN
+      WITH changed AS (
+        UPDATE public.media_assets SET featured_at=NULL, featured_by=NULL,
+          moderation_status=CASE WHEN p_media='delete' THEN 'deleted' ELSE 'withdrawn' END,
+          upload_status=CASE WHEN p_media='delete' THEN 'deleted' ELSE upload_status END
+          WHERE member_id=p_member AND upload_status='completed' AND moderation_status IN ('approved','hidden')
+          RETURNING storage_key
+      ) SELECT coalesce(array_agg(storage_key),'{}') INTO keys FROM changed;
+    END IF;
+    UPDATE public.event_members SET
+      status=CASE WHEN p_action='ban' THEN 'banned' ELSE 'left' END,
+      banned_at=CASE WHEN p_action='ban' THEN now() END,
+      banned_by=CASE WHEN p_action='ban' THEN p_host END,
+      ban_reason=CASE WHEN p_action='ban' THEN left(p_reason,200) END,
+      left_at=CASE WHEN p_action<>'ban' THEN now() END,
+      leave_retention=CASE WHEN p_action='leave' THEN p_media END,
+      pending_queue_count=0, session_version=session_version+1
+      WHERE id=p_member RETURNING * INTO m;
+    SELECT count(*) INTO retained_count FROM public.media_assets
+      WHERE member_id=p_member AND upload_status='completed' AND moderation_status IN ('approved','hidden');
+  ELSE
+    RAISE EXCEPTION 'INVALID_STATE_TRANSITION';
+  END IF;
+  RETURN jsonb_build_object('member',m,'alreadyLeft',false,'cancelledAssetCount',cancelled_count,
+    'retainedAssetCount',retained_count,'withdrawnAssetCount',cardinality(keys),
+    'withdrawnStorageKeys',keys,'deletedStorageKeys',keys);
+END;
+$$;
+
+-- A second, durable sweep after signed PUTs expire covers restarts and late PUTs.
+CREATE FUNCTION public.queue_removed_original() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
+BEGIN
+  IF NEW.moderation_status IN ('deleted','withdrawn') OR NEW.upload_status IN ('cancelled','deleted') THEN
+    NEW.cleanup_due_at := now() + interval '2 hours';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER trg_queue_removed_original BEFORE UPDATE OF moderation_status, upload_status
+  ON public.media_assets FOR EACH ROW EXECUTE FUNCTION public.queue_removed_original();
+CREATE INDEX idx_cleanup_due ON public.media_assets(cleanup_due_at, id) WHERE cleanup_due_at IS NOT NULL;
+
+REVOKE ALL ON public.hosts, public.events, public.event_members, public.guest_albums,
+  public.media_assets, public.upload_status_logs FROM PUBLIC, anon, authenticated;
+GRANT USAGE ON SCHEMA public TO service_role;
+GRANT SELECT, INSERT, UPDATE ON public.hosts, public.events, public.event_members,
+  public.guest_albums, public.media_assets TO service_role;
+REVOKE EXECUTE ON FUNCTION public.change_membership(uuid,uuid,text,text,uuid,integer,boolean,text),
+  public.provision_guest_album(), public.event_upload_phase(public.events,timestamptz),
+  public.enforce_media_insert(), public.enforce_media_confirm(), public.apply_media_counters(),
+  public.can_view_main_gallery(uuid,uuid), public.queue_removed_original()
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.change_membership(uuid,uuid,text,text,uuid,integer,boolean,text),
+  public.event_upload_phase(public.events,timestamptz) TO service_role;

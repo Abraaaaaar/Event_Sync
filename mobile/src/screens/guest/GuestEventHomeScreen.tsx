@@ -165,6 +165,7 @@ export function GuestEventHomeScreen({
         event: me.event,
       };
 
+      if (!isMountedRef.current || mobileSyncEngine.isEventHalted(eventId)) return;
       await updateActiveSyncSession(next).catch(() => {});
 
       if (isMountedRef.current && didSessionMetadataChange(current, next)) {
@@ -252,6 +253,10 @@ export function GuestEventHomeScreen({
   }, [completedCount, syncSessionState]);
 
   async function handleManualScan() {
+    if (settings.syncPaused || isMuted) {
+      Alert.alert('Sync on hold', 'Resume sync or wait for the host to unmute you.');
+      return;
+    }
     if (isClosed) {
       Alert.alert('Event Ended', 'Uploads are closed for this event.');
       return;
@@ -274,7 +279,7 @@ export function GuestEventHomeScreen({
 
       Alert.alert(
         'Camera Roll Sync Report',
-        `Scanned: ${diag.scanned} | In Window: ${diag.inWindow}\nNewly Queued: ${diag.added} | Already Synced: ${diag.skippedDuplicate} | Skipped (Paused): ${diag.skippedPaused}\nNewest Photo: ${diag.newestAssetTime || 'None'}${errLine}${limitedHint}`
+        `Scanned: ${diag.scanned} | In Window: ${diag.inWindow}\nNewly Queued: ${diag.added} | Already checked: ${diag.skippedDuplicate} | Skipped (Paused): ${diag.skippedPaused}\nFiltered: ${diag.skippedUnsupported} | Errors: ${diag.errors.length}\nNewest Photo: ${diag.newestAssetTime || 'None'}${errLine}${limitedHint}`
       );
     } catch (err: any) {
       setScanError(err?.message || 'Scan failed');
@@ -290,7 +295,7 @@ export function GuestEventHomeScreen({
     setLeaving(true);
     try {
       const retention = canWithdraw && withdrawUploads ? 'withdraw' : 'keep';
-      const res = await executeGuestLeave(sessionRef.current, retention);
+      const res = await executeGuestLeave(sessionRef.current, retention, true);
       if (!res.ok) {
         Alert.alert('Could Not Leave', res.error || 'Please try again.');
         return;
@@ -335,6 +340,7 @@ export function GuestEventHomeScreen({
     ? 'Uploads paused by host (view-only)'
     : settings.syncPaused
     ? 'Sync Paused — device camera shots skipped'
+    : !settings.autoWatchCameraRoll ? 'Manual scans • Open Queue to sync'
     : `Auto-Sync ON • ${uploadedCount} synced, ${pendingCount} pending`;
 
   return (

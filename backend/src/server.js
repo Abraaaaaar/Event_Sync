@@ -4,6 +4,9 @@ import { createApp } from './app.js';
 
 loadEnvFile();
 const config = getConfig();
+if (config.databaseMode === 'local' || config.storageMode === 'local') {
+  console.warn('Local data requires a persistent volume on hosted services. Check both database and storage paths before using real media.');
+}
 const handler = createApp({ config });
 const server = http.createServer(handler);
 

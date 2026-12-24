@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   View,
+  AppState,
+  ScrollView,
   Text,
   TouchableOpacity,
   StyleSheet,
@@ -10,8 +12,11 @@ import {
   ActivityIndicator,
   Alert,
 } from 'react-native';
+import * as Network from 'expo-network';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { HostCreateEventScreen } from '../screens/host/HostCreateEventScreen';
+import { eventSyncApi, watchHostExpiry } from '../services/api';
+import { hostBookmark, canManage } from '../services/hostSession';
+import { HostCreateEventScreen, HostSignIn } from '../screens/host/HostCreateEventScreen';
 import { HostEventManagerScreen } from '../screens/host/HostEventManagerScreen';
 import { GuestJoinScreen } from '../screens/guest/GuestJoinScreen';
 import { GuestConsentSettingsScreen } from '../screens/guest/GuestConsentSettingsScreen';
@@ -30,7 +35,10 @@ type Route =
   | 'guest_consent'
   | 'guest_home';
 
+type HostBookmark = { hostSession: HostSession; hostEvent: EventRecord; qrPayload: string; webFallbackUrl: string };
 interface PersistedState {
+  otherHosts: HostBookmark[];
+  pendingConsent: boolean;
   route: Route;
   hostSession: HostSession | null;
   hostEvent: EventRecord | null;
@@ -40,6 +48,41 @@ interface PersistedState {
 }
 
 export function AppNavigator() {
+  const [activeHost, setActiveHost] = useState<HostSession | null>(null);
+  const [restoring, setRestoring] = useState(true);
+  useEffect(() => {
+    let live = true;
+    eventSyncApi.restoreHost().then(session => {
+      if (live) setActiveHost(session);
+    }).catch(() => {
+      if (live) Alert.alert('Host session unavailable', 'Reconnect and reopen the app or sign in again.');
+    }).finally(() => { if (live) setRestoring(false); });
+    return () => { live = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!activeHost) return;
+    const check = () => {
+      if (activeHost.refreshExpiresAt <= Date.now()) setActiveHost(null);
+    };
+    const timer = setInterval(check, 60000);
+    const subscription = AppState.addEventListener('change', check);
+    return () => { clearInterval(timer); subscription.remove(); };
+  }, [activeHost]);
+
+  useEffect(() => watchHostExpiry(token => {
+    setActiveHost(current => current?.token === token ? null : current);
+  }), []);
+
+  function signOut() {
+    setActiveHost(null);
+    setRoute('role_select');
+    if (activeHost) eventSyncApi.logoutHost().catch(() =>
+      Alert.alert('Logout incomplete', 'Could not confirm local and server logout. Reconnect and check before sharing this device.'));
+  }
+
+  const [otherHosts, setOtherHosts] = useState<HostBookmark[]>([]);
+  const [pendingConsent, setPendingConsent] = useState(false);
   const [hydrated, setHydrated] = useState(false);
   const [route, setRoute] = useState<Route>('role_select');
   const [hostSession, setHostSession] = useState<HostSession | null>(null);
@@ -50,6 +93,14 @@ export function AppNavigator() {
   const [managerInitialTab, setManagerInitialTab] = useState<'gallery' | 'invite'>('gallery');
 
   useEffect(() => {
+    const retry = () => flushPendingLeaves().catch(() => {});
+    const net = Network.addNetworkStateListener(state => { if (state.isConnected) retry(); });
+    const app = AppState.addEventListener('change', state => { if (state === 'active') retry(); });
+    const timer = setInterval(retry, 60000);
+    return () => { net.remove(); app.remove(); clearInterval(timer); };
+  }, []);
+
+  useEffect(() => {
     let active = true;
     (async () => {
       try {
@@ -58,7 +109,10 @@ export function AppNavigator() {
         const raw = await AsyncStorage.getItem(APP_STATE_KEY);
         if (raw && active) {
           const saved = JSON.parse(raw) as Partial<Omit<PersistedState, 'route'>> & { route?: string };
-          if (saved.hostSession) setHostSession(saved.hostSession);
+          setOtherHosts((saved.otherHosts || []).map(h => ({ ...h, hostSession: hostBookmark(h.hostSession) })));
+          setPendingConsent(saved.pendingConsent ?? (saved.route === 'guest_consent'));
+          if (saved.guestSession && mobileSyncEngine.isEventHalted(saved.guestSession.event.id)) saved.guestSession = null;
+          if (saved.hostSession) setHostSession(hostBookmark(saved.hostSession));
           if (saved.hostEvent) setHostEvent(saved.hostEvent);
           if (saved.qrPayload) setQrPayload(saved.qrPayload);
           if (saved.webFallbackUrl) setWebFallbackUrl(saved.webFallbackUrl);
@@ -89,7 +143,7 @@ export function AppNavigator() {
   useEffect(() => {
     if (!hydrated) return;
     const state: PersistedState = {
-      route,
+      route, otherHosts, pendingConsent,
       hostSession,
       hostEvent,
       qrPayload,
@@ -97,7 +151,7 @@ export function AppNavigator() {
       guestSession,
     };
     AsyncStorage.setItem(APP_STATE_KEY, JSON.stringify(state)).catch(() => {});
-  }, [hydrated, route, hostSession, hostEvent, qrPayload, webFallbackUrl, guestSession]);
+  }, [hydrated, otherHosts, pendingConsent, route, hostSession, hostEvent, qrPayload, webFallbackUrl, guestSession]);
 
   // Global revocation handler: if sync engine hits SESSION_REVOKED / MEMBER_BANNED / EVENT_ARCHIVED
   useEffect(() => {
@@ -127,6 +181,7 @@ export function AppNavigator() {
   }, []);
 
   const handleGuestLeft = useCallback(() => {
+    setPendingConsent(false);
     setGuestSession(null);
     setRoute('role_select');
   }, []);
@@ -141,6 +196,17 @@ export function AppNavigator() {
     setRoute('role_select');
     Alert.alert('Session Ended', msg || "You're no longer in this event.");
   }, []);
+
+  function openHost(next: HostBookmark) {
+    const previous = hostSession && hostEvent ? [{ hostSession, hostEvent, qrPayload, webFallbackUrl }] : [];
+    setOtherHosts(list => [...previous, ...list].filter(h => h.hostEvent.id !== next.hostEvent.id));
+    setHostSession(hostBookmark(next.hostSession));
+    setHostEvent(next.hostEvent);
+    setQrPayload(next.qrPayload);
+    setWebFallbackUrl(next.webFallbackUrl);
+    setManagerInitialTab('gallery');
+    setRoute('host_manager');
+  }
 
   function renderHeader() {
     if (route === 'role_select') return null;
@@ -174,24 +240,21 @@ export function AppNavigator() {
       {renderHeader()}
 
       {route === 'role_select' && (
-        <View style={styles.home}>
+        <ScrollView contentContainerStyle={[styles.home, { flex: undefined, flexGrow: 1 }]}>
           <Text style={styles.logo}>EventSync</Text>
           <Text style={styles.tagline}>
             Full-resolution event photos & videos synced automatically from your device camera into isolated guest albums.
           </Text>
 
+          {activeHost && <TouchableOpacity style={styles.resumeBtn} onPress={signOut}>
+            <Text style={styles.btnTitle}>Sign out of {activeHost.host.email}</Text>
+          </TouchableOpacity>}
           {hostSession && hostEvent && (
             <TouchableOpacity
               style={styles.resumeBtn}
               onPress={() => {
                 setManagerInitialTab('gallery');
                 setRoute('host_manager');
-              }}
-              onLongPress={() => {
-                setHostSession(null);
-                setHostEvent(null);
-                setQrPayload('');
-                setWebFallbackUrl('');
               }}
             >
               <Text style={styles.btnTitle}>Open Event Manager ({hostEvent.invite_code})</Text>
@@ -201,10 +264,15 @@ export function AppNavigator() {
             </TouchableOpacity>
           )}
 
+          {otherHosts.map(h => (
+            <TouchableOpacity key={h.hostEvent.id} style={styles.resumeBtn} onPress={() => openHost(h)}>
+              <Text style={styles.btnTitle}>Manage {h.hostEvent.title} ({h.hostEvent.invite_code})</Text>
+            </TouchableOpacity>
+          ))}
           {guestSession && (
             <TouchableOpacity
               style={styles.guestResumeBtn}
-              onPress={() => setRoute('guest_home')}
+              onPress={() => setRoute(pendingConsent ? 'guest_consent' : 'guest_home')}
             >
               <Text style={styles.btnTitle}>
                 Open Event Manager ({guestSession.event.invite_code})
@@ -220,29 +288,36 @@ export function AppNavigator() {
             <Text style={styles.btnSub}>Create an event & manage gallery, members, invites and exports</Text>
           </TouchableOpacity>
 
-          <TouchableOpacity style={styles.guestBtn} onPress={() => setRoute('guest_join')}>
+          <TouchableOpacity style={styles.guestBtn} onPress={() => guestSession ? Alert.alert('Already joined', 'Leave your current guest event before joining another.') : setRoute('guest_join')}>
             <Text style={styles.btnTitle}>I&apos;m a Guest</Text>
             <Text style={styles.btnSub}>Scan QR or enter invite code to auto-sync device camera captures</Text>
           </TouchableOpacity>
-        </View>
+        </ScrollView>
       )}
 
-      {route === 'host_create' && (
-        <HostCreateEventScreen
+      {(route === 'host_create' || route === 'host_manager') && restoring && <ActivityIndicator />}
+      {(route === 'host_create' || route === 'host_manager') && !restoring && !activeHost && (
+        <HostSignIn key={route} emailHint={route === 'host_manager' ? hostSession?.host.email : undefined}
+          onVerified={setActiveHost} />
+      )}
+      {route === 'host_manager' && activeHost && !canManage(activeHost, hostSession) && (
+        <TouchableOpacity style={styles.resumeBtn} onPress={signOut}>
+          <Text style={styles.btnTitle}>Sign out and reopen with the original Google account</Text>
+        </TouchableOpacity>
+      )}
+      {route === 'host_create' && activeHost && (
+        <HostCreateEventScreen session={activeHost}
           onEventCreated={({ session, event, qrPayload: qr, webFallbackUrl: web }) => {
-            setHostSession(session);
-            setHostEvent(event);
-            setQrPayload(qr);
-            setWebFallbackUrl(web);
+            openHost({ hostSession: session, hostEvent: event, qrPayload: qr, webFallbackUrl: web });
             setManagerInitialTab('invite');
             setRoute('host_manager');
           }}
         />
       )}
 
-      {route === 'host_manager' && hostSession && hostEvent && (
+      {route === 'host_manager' && activeHost && canManage(activeHost, hostSession) && hostEvent && (
         <HostEventManagerScreen
-          token={hostSession.token}
+          token={activeHost.token}
           event={hostEvent}
           qrPayload={qrPayload}
           webFallbackUrl={webFallbackUrl}
@@ -254,6 +329,7 @@ export function AppNavigator() {
       {route === 'guest_join' && (
         <GuestJoinScreen
           onJoined={(session) => {
+            setPendingConsent(true);
             setGuestSession(session);
             setRoute('guest_consent');
           }}
@@ -264,7 +340,7 @@ export function AppNavigator() {
         <GuestConsentSettingsScreen
           session={guestSession}
           isOnboarding
-          onContinue={() => setRoute('guest_home')}
+          onContinue={() => { setPendingConsent(false); setRoute('guest_home'); }}
           onLeftEvent={handleGuestLeft}
         />
       )}

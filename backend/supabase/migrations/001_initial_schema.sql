@@ -67,6 +67,7 @@ DO $$ BEGIN
         'uploading',
         'completed',
         'failed',
+        'cancelled',
         'deleted'
     );
 EXCEPTION
@@ -136,3 +137,8 @@ CREATE POLICY "media_host_all" ON public.media_assets
             WHERE e.id = media_assets.event_id AND e.host_id = auth.uid()
         )
     );
+
+-- Apply this file in its own transaction before 002 uses the enum label.
+ALTER TYPE public.upload_status ADD VALUE IF NOT EXISTS 'cancelled';
+REVOKE ALL ON public.hosts, public.events, public.event_participants,
+  public.media_assets, public.upload_status_logs FROM PUBLIC, anon, authenticated;

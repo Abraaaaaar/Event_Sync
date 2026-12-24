@@ -20,34 +20,72 @@ function pickAvatarColor(seed) {
   return AVATAR_COLORS[hash % AVATAR_COLORS.length];
 }
 
+const errors = new Map([
+  ['EVENT_NOT_FOUND', 404], ['EVENT_ARCHIVED', 410], ['EVENT_ENDED', 403],
+  ['SESSION_REVOKED', 401], ['MEMBERSHIP_REVOKED', 403], ['MEMBER_BANNED', 403],
+  ['MEMBER_UPLOAD_MUTED', 403], ['WITHDRAW_NOT_ALLOWED', 403], ['FORBIDDEN', 403],
+  ['CAPTURED_BEFORE_REJOIN', 403], ['CAPTURED_AFTER_EVENT_END', 403],
+  ['BEFORE_EVENT_WINDOW', 403], ['EVENT_QUOTA_EXCEEDED', 413], ['INVALID_STATE_TRANSITION', 409],
+]);
+
+function databaseError(detail = {}) {
+  let code = 'DATABASE_UNAVAILABLE';
+  if (detail?.code === 'P0001' && errors.has(detail.message)) code = detail.message;
+  if (detail?.code === '23514' && detail.message?.includes('events_storage_quota_cap')) code = 'EVENT_QUOTA_EXCEEDED';
+  if (detail?.code === '23505') code = 'DATABASE_CONFLICT';
+  const statusCode = errors.get(code) || (code === 'DATABASE_CONFLICT' ? 409 : 503);
+  const message = statusCode === 503 ? 'Database unavailable. Try again later.' : code.replaceAll('_',' ').toLowerCase();
+  return Object.assign(new Error(message), { code, statusCode });
+}
+
 /**
  * Production Supabase PostgreSQL repository using PostgREST over Node 18 native fetch.
  * Mirrors localRepository.js for v2 lifecycle, privacy, per-guest albums, and Event Manager.
  */
 export function createSupabaseRepository({ url, serviceRoleKey }) {
   if (!url || !serviceRoleKey) {
-    throw new Error('SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required when DATABASE_MODE=supabase');
+    throw new Error('SUPABASE_URL and a backend secret are required when DATABASE_MODE=supabase');
   }
 
   const baseHeaders = {
     apikey: serviceRoleKey,
-    Authorization: `Bearer ${serviceRoleKey}`,
+    ...(serviceRoleKey.startsWith('sb_secret_') ? {} : { Authorization: `Bearer ${serviceRoleKey}` }),
     'Content-Type': 'application/json',
     Prefer: 'return=representation',
   };
 
-  async function request(tablePath, { method = 'GET', body } = {}) {
-    const res = await fetch(`${url}/rest/v1/${tablePath}`, {
-      method,
-      headers: baseHeaders,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
-    if (!res.ok) {
+  async function request(tablePath, { method = 'GET', body, signal = AbortSignal.timeout(15000) } = {}) {
+    let res, data;
+    try {
+      res = await fetch(`${url}/rest/v1/${tablePath}`, {
+        method, signal, redirect: 'error', headers: baseHeaders,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
       const text = await res.text();
-      throw new Error(`Supabase request failed (${res.status}): ${text}`);
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      throw databaseError();
     }
-    const text = await res.text();
-    return text ? JSON.parse(text) : null;
+    if (!res.ok) throw databaseError(data);
+    return data;
+  }
+
+  async function allRows(query) {
+    const rows = [];
+    const ordered = query + (query.includes('&order=') ? ',id.asc' : '&order=id.asc');
+    for (;;) {
+      const page = await request(ordered + '&limit=500&offset=' + rows.length);
+      if (!Array.isArray(page)) throw databaseError();
+      if (!page.length) return rows;
+      rows.push(...page);
+    }
+  }
+
+  async function changeMembership(eventId, memberId, action, media, host, version, muted, reason) {
+    return request('rpc/change_membership', { method: 'POST', body: {
+      p_event: eventId, p_member: memberId, p_action: action, p_media: media,
+      p_host: host, p_version: version, p_muted: muted, p_reason: reason,
+    } });
   }
 
   function enrichMedia(row) {
@@ -64,14 +102,61 @@ export function createSupabaseRepository({ url, serviceRoleKey }) {
   }
 
   return {
-    async upsertHost({ email, displayName }) {
+    async checkReady(signal, requireSessions = false) {
+      const rows = await request('media_assets?select=id,cleanup_due_at,guest_album_id&limit=1', { signal });
+      if (!Array.isArray(rows)) throw databaseError();
+      if (requireSessions) {
+        const sessions = await request('host_sessions?select=host_id,access_until,refresh_until&limit=0', { signal });
+        if (!Array.isArray(sessions)) throw databaseError();
+      }
+    },
+
+    async dueRemovals(now) {
+      return allRows('media_assets?select=id,event_id,storage_key,cleanup_due_at&cleanup_due_at=lte.' +
+        encodeURIComponent(now.toISOString()) + '&or=(moderation_status.in.(deleted,withdrawn),upload_status.in.(cancelled,deleted))');
+    },
+
+    async markRemoved(row) {
+      const updated = await request('media_assets?id=eq.' + encodeURIComponent(row.id) +
+        '&cleanup_due_at=eq.' + encodeURIComponent(row.cleanup_due_at), {
+        method: 'PATCH', body: { cleanup_due_at: null },
+      });
+      if (updated?.length !== 1) throw databaseError();
+    },
+
+    async addHostSession(row, now) {
+      await request(`host_sessions?refresh_until=lte.${now}&select=host_id`, { method: 'DELETE' });
+      await request('host_sessions', { method: 'POST', body: row });
+    },
+    async hostAccess(hash, now) {
+      const [row] = await request(`host_sessions?access_hash=eq.${hash}&access_until=gt.${now}&select=host_id`);
+      return row;
+    },
+    async hostRefresh(hash, now) {
+      const [row] = await request(`host_sessions?refresh_hash=eq.${hash}&refresh_until=gt.${now}&select=refresh_until,host:hosts(id,email,display_name)`);
+      return row;
+    },
+    async rotateHostSession(hash, fields, now) {
+      const rows = await request(`host_sessions?refresh_hash=eq.${hash}&refresh_until=gt.${now}&select=host_id`,
+        { method: 'PATCH', body: fields });
+      return rows.length === 1;
+    },
+    async removeHostSession(field, hash) {
+      await request(`host_sessions?${field}=eq.${hash}&select=host_id`, { method: 'DELETE' });
+    },
+
+    async upsertHost({ id, email, displayName }) {
       const normalized = String(email).trim().toLowerCase();
+      if (id) {
+        const [linked] = await request(`hosts?id=eq.${encodeURIComponent(id)}&limit=1`);
+        if (linked) return linked;
+      }
       const existing = await request(`hosts?email=eq.${encodeURIComponent(normalized)}&limit=1`);
       if (existing && existing.length > 0) return existing[0];
       const [created] = await request('hosts', {
         method: 'POST',
         body: {
-          id: crypto.randomUUID(),
+          id: id || crypto.randomUUID(),
           email: normalized,
           display_name: displayName || normalized.split('@')[0],
           plan_tier: 'free',
@@ -157,13 +242,13 @@ export function createSupabaseRepository({ url, serviceRoleKey }) {
       const event = await this.getEventById(eventId);
       if (!event) return null;
       const activeMembers =
-        (await request(
+        (await allRows(
           `event_members?event_id=eq.${encodeURIComponent(eventId)}&status=eq.active&select=id,pending_queue_count`
         )) || [];
       const membersWithPending = activeMembers.filter((m) => Number(m.pending_queue_count || 0) > 0);
       const reportedPendingItems = membersWithPending.reduce((s, m) => s + Number(m.pending_queue_count || 0), 0);
       const inFlight =
-        (await request(
+        (await allRows(
           `media_assets?event_id=eq.${encodeURIComponent(eventId)}&upload_status=in.(presigned,uploading)&select=id`
         )) || [];
       return {
@@ -198,15 +283,16 @@ export function createSupabaseRepository({ url, serviceRoleKey }) {
           });
         }
         if (existing.status === 'active') {
-          const [updated] = await request(`event_members?id=eq.${encodeURIComponent(existing.id)}`, {
+          const [updated] = await request(`event_members?id=eq.${encodeURIComponent(existing.id)}&status=eq.${existing.status}&session_version=eq.${existing.session_version}`, {
             method: 'PATCH',
             body: {
               ...(displayName?.trim() ? { display_name: displayName.trim().slice(0, 60) } : {}),
               last_seen_at: nowIso,
             },
           });
+          if (!updated) throw databaseError({ code: 'P0001', message: 'SESSION_REVOKED' });
           const album = await this.getAlbumByMemberId(existing.id);
-          return { member: updated || existing, album, rejoined: false };
+          return { member: updated, album, rejoined: false };
         }
         if (event.joins_locked) {
           throw Object.assign(new Error('The host has paused new joins for this event.'), {
@@ -214,7 +300,7 @@ export function createSupabaseRepository({ url, serviceRoleKey }) {
             code: 'JOINS_LOCKED',
           });
         }
-        const [rejoinedMember] = await request(`event_members?id=eq.${encodeURIComponent(existing.id)}`, {
+        const [rejoinedMember] = await request(`event_members?id=eq.${encodeURIComponent(existing.id)}&status=eq.${existing.status}&session_version=eq.${existing.session_version}`, {
           method: 'PATCH',
           body: {
             status: 'active',
@@ -227,6 +313,7 @@ export function createSupabaseRepository({ url, serviceRoleKey }) {
           },
         });
         const album = await this.getAlbumByMemberId(existing.id);
+        if (!rejoinedMember) throw databaseError({ code: 'P0001', message: 'SESSION_REVOKED' });
         return { member: rejoinedMember, album, rejoined: true };
       }
 
@@ -288,72 +375,14 @@ export function createSupabaseRepository({ url, serviceRoleKey }) {
       return updated || null;
     },
 
-    async leaveEvent({ eventId, memberId, uploadRetention = 'keep', now = new Date() }) {
-      const member = await this.getMemberById(memberId);
-      if (!member || member.event_id !== eventId) return null;
-      if (member.status === 'left') {
-        return {
-          member,
-          alreadyLeft: true,
-          cancelledAssetCount: 0,
-          withdrawnAssetCount: 0,
-          retainedAssetCount: 0,
-          withdrawnStorageKeys: [],
-        };
-      }
-
-      const nowIso = (now instanceof Date ? now : new Date(now)).toISOString();
-      const cancelled =
-        (await request(
-          `media_assets?event_id=eq.${encodeURIComponent(eventId)}&member_id=eq.${encodeURIComponent(
-            memberId
-          )}&upload_status=in.(presigned,uploading)`,
-          { method: 'PATCH', body: { upload_status: 'cancelled', cancelled_reason: 'member_left' } }
-        )) || [];
-
-      let withdrawn = [];
-      if (uploadRetention === 'withdraw') {
-        withdrawn =
-          (await request(
-            `media_assets?event_id=eq.${encodeURIComponent(eventId)}&member_id=eq.${encodeURIComponent(
-              memberId
-            )}&upload_status=eq.completed&moderation_status=in.(approved,hidden)`,
-            { method: 'PATCH', body: { moderation_status: 'withdrawn', featured_at: null, featured_by: null } }
-          )) || [];
-      }
-
-      const [updated] = await request(`event_members?id=eq.${encodeURIComponent(memberId)}`, {
-        method: 'PATCH',
-        body: {
-          status: 'left',
-          left_at: nowIso,
-          leave_retention: uploadRetention,
-          pending_queue_count: 0,
-          session_version: Number(member.session_version || 1) + 1,
-        },
-      });
-
-      const retained =
-        (await request(
-          `media_assets?event_id=eq.${encodeURIComponent(eventId)}&member_id=eq.${encodeURIComponent(
-            memberId
-          )}&upload_status=eq.completed&moderation_status=in.(approved,hidden)&select=id`
-        )) || [];
-
-      return {
-        member: updated || member,
-        alreadyLeft: false,
-        cancelledAssetCount: cancelled.length,
-        withdrawnAssetCount: withdrawn.length,
-        retainedAssetCount: retained.length,
-        withdrawnStorageKeys: withdrawn.map((w) => w.storage_key),
-      };
+    async leaveEvent({ eventId, memberId, uploadRetention = 'keep', sessionVersion }) {
+      return changeMembership(eventId, memberId, 'leave', uploadRetention, null, sessionVersion, false, null);
     },
 
     async listEventMembers(eventId, { status = 'all' } = {}) {
       const statusFilter = status === 'all' ? '' : `&status=eq.${encodeURIComponent(status)}`;
       const rows =
-        (await request(
+        (await allRows(
           `event_members?event_id=eq.${encodeURIComponent(
             eventId
           )}${statusFilter}&select=*,guest_albums(id,media_count,total_bytes)&order=last_seen_at.desc`
@@ -380,104 +409,8 @@ export function createSupabaseRepository({ url, serviceRoleKey }) {
       });
     },
 
-    async moderateMember({
-      eventId,
-      memberId,
-      action,
-      hostId,
-      mediaAction = 'keep',
-      reason = null,
-      uploadsMuted = false,
-      now = new Date(),
-    }) {
-      const member = await this.getMemberById(memberId);
-      if (!member || member.event_id !== eventId) return null;
-      const nowIso = (now instanceof Date ? now : new Date(now)).toISOString();
-      let deletedStorageKeys = [];
-
-      if (action === 'mute') {
-        const [updated] = await request(`event_members?id=eq.${encodeURIComponent(memberId)}`, {
-          method: 'PATCH',
-          body: { uploads_muted: Boolean(uploadsMuted) },
-        });
-        return { member: updated || member, deletedStorageKeys };
-      }
-
-      if (action === 'unban') {
-        if (member.status === 'banned') {
-          const [updated] = await request(`event_members?id=eq.${encodeURIComponent(memberId)}`, {
-            method: 'PATCH',
-            body: {
-              status: 'left',
-              banned_at: null,
-              banned_by: null,
-              ban_reason: null,
-              left_at: nowIso,
-              session_version: Number(member.session_version || 1) + 1,
-            },
-          });
-          return { member: updated || member, deletedStorageKeys };
-        }
-        return { member, deletedStorageKeys };
-      }
-
-      const cancelReason = action === 'ban' ? 'member_banned' : 'member_left';
-      await request(
-        `media_assets?event_id=eq.${encodeURIComponent(eventId)}&member_id=eq.${encodeURIComponent(
-          memberId
-        )}&upload_status=in.(presigned,uploading)`,
-        { method: 'PATCH', body: { upload_status: 'cancelled', cancelled_reason: cancelReason } }
-      );
-
-      if (mediaAction === 'hide') {
-        await request(
-          `media_assets?event_id=eq.${encodeURIComponent(eventId)}&member_id=eq.${encodeURIComponent(
-            memberId
-          )}&upload_status=eq.completed&moderation_status=eq.approved`,
-          { method: 'PATCH', body: { moderation_status: 'hidden', featured_at: null, featured_by: null } }
-        );
-      } else if (mediaAction === 'delete') {
-        const deleted =
-          (await request(
-            `media_assets?event_id=eq.${encodeURIComponent(eventId)}&member_id=eq.${encodeURIComponent(
-              memberId
-            )}&upload_status=eq.completed&moderation_status=in.(approved,hidden)`,
-            {
-              method: 'PATCH',
-              body: {
-                moderation_status: 'deleted',
-                upload_status: 'deleted',
-                featured_at: null,
-                featured_by: null,
-              },
-            }
-          )) || [];
-        deletedStorageKeys = deleted.map((d) => d.storage_key);
-      }
-
-      const memberPatch =
-        action === 'ban'
-          ? {
-              status: 'banned',
-              banned_at: nowIso,
-              banned_by: hostId || null,
-              ban_reason: reason ? String(reason).slice(0, 200) : null,
-              left_at: null,
-              pending_queue_count: 0,
-              session_version: Number(member.session_version || 1) + 1,
-            }
-          : {
-              status: 'left',
-              left_at: nowIso,
-              pending_queue_count: 0,
-              session_version: Number(member.session_version || 1) + 1,
-            };
-
-      const [updated] = await request(`event_members?id=eq.${encodeURIComponent(memberId)}`, {
-        method: 'PATCH',
-        body: memberPatch,
-      });
-      return { member: updated || member, deletedStorageKeys };
+    async moderateMember({ eventId, memberId, action, hostId, mediaAction = 'keep', reason = null, uploadsMuted = false }) {
+      return changeMembership(eventId, memberId, action, mediaAction, hostId, null, uploadsMuted, reason);
     },
 
     async findMediaByHash(eventId, sha256Hash) {
@@ -524,7 +457,7 @@ export function createSupabaseRepository({ url, serviceRoleKey }) {
     async confirmMediaAsset(mediaId, metadata = {}) {
       const existing = await this.getMediaAssetById(mediaId);
       if (!existing) return null;
-      if (existing.upload_status === 'completed') return enrichMedia(existing);
+      if (existing.upload_status === 'completed' && !['withdrawn','deleted'].includes(existing.moderation_status)) return enrichMedia(existing);
 
       const updatedRows = await request(
         `media_assets?id=eq.${encodeURIComponent(mediaId)}&upload_status=in.(presigned,uploading)`,
@@ -541,12 +474,16 @@ export function createSupabaseRepository({ url, serviceRoleKey }) {
         }
       );
       // Counters are updated atomically by trg_apply_media_counters
-      return enrichMedia(updatedRows?.[0] || existing);
+      const current = updatedRows?.[0] || await this.getMediaAssetById(mediaId);
+      if (current?.upload_status !== 'completed' || ['withdrawn','deleted'].includes(current.moderation_status)) {
+        throw databaseError({ code: 'P0001', message: 'INVALID_STATE_TRANSITION' });
+      }
+      return enrichMedia(current);
     },
 
     async listEventAlbums(eventId, { forRole = 'host', viewerMemberId = null } = {}) {
       const albums =
-        (await request(
+        (await allRows(
           `guest_albums?event_id=eq.${encodeURIComponent(
             eventId
           )}&select=*,event_members(status,uploads_muted,avatar_color,last_seen_at,pending_queue_count)&order=last_upload_at.desc.nullslast`
@@ -556,7 +493,7 @@ export function createSupabaseRepository({ url, serviceRoleKey }) {
       for (const a of albums) {
         const m = Array.isArray(a.event_members) ? a.event_members[0] : a.event_members;
         const approvedMedia =
-          (await request(
+          (await allRows(
             `media_assets?guest_album_id=eq.${encodeURIComponent(
               a.id
             )}&upload_status=eq.completed&moderation_status=eq.approved&select=id,storage_key,thumbnail_key&order=captured_at.desc`
@@ -598,7 +535,7 @@ export function createSupabaseRepository({ url, serviceRoleKey }) {
     async listAlbumMedia(eventId, albumId, { approvedOnly = false } = {}) {
       const modFilter = approvedOnly ? 'moderation_status=eq.approved' : 'moderation_status=in.(approved,hidden)';
       const rows =
-        (await request(
+        (await allRows(
           `media_assets?event_id=eq.${encodeURIComponent(eventId)}&guest_album_id=eq.${encodeURIComponent(
             albumId
           )}&upload_status=eq.completed&${modFilter}&select=*,event_members(display_name)&order=captured_at.desc`
@@ -608,7 +545,7 @@ export function createSupabaseRepository({ url, serviceRoleKey }) {
 
     async listFeaturedMedia(eventId) {
       const rows =
-        (await request(
+        (await allRows(
           `media_assets?event_id=eq.${encodeURIComponent(
             eventId
           )}&upload_status=eq.completed&moderation_status=eq.approved&featured_at=not.is.null&select=*,event_members(display_name)&order=featured_at.desc`
@@ -653,10 +590,10 @@ export function createSupabaseRepository({ url, serviceRoleKey }) {
     async listEventMedia(eventId, { includeHidden = false } = {}) {
       const modFilter = includeHidden ? 'moderation_status=in.(approved,hidden)' : 'moderation_status=eq.approved';
       const rows =
-        (await request(
+        (await allRows(
           `media_assets?event_id=eq.${encodeURIComponent(
             eventId
-          )}&upload_status=eq.completed&${modFilter}&select=*,event_members(display_name),guest_albums(display_label)&order=captured_at.desc`
+          )}&upload_status=eq.completed&${modFilter}&select=*,event_members(display_name),guest_albums!fk_media_album_owner(display_label)&order=captured_at.desc`
         )) || [];
       return rows.map(enrichMedia);
     },

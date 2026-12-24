@@ -1,8 +1,10 @@
+import { restoreAfterRefusal } from './guestRecovery';
+import { Alert } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Crypto from 'expo-crypto';
 import { ApiError, eventSyncApi } from './api';
 import { deleteTempCacheFile, mobileSyncEngine } from './mediaWatcher';
-import { stopForegroundSync } from './foregroundSyncService';
+import { stopForegroundSync, startForegroundSync } from './foregroundSyncService';
 import type { GuestSession } from '../types';
 
 const DEVICE_INSTALL_ID_KEY = 'eventsync.device_install_id.v1';
@@ -30,12 +32,8 @@ export async function getOrCreateDeviceInstallId(): Promise<string> {
 }
 
 async function loadPendingLeaves(): Promise<PendingLeaveRecord[]> {
-  try {
-    const raw = await AsyncStorage.getItem(PENDING_LEAVES_KEY);
-    return raw ? (JSON.parse(raw) as PendingLeaveRecord[]) : [];
-  } catch {
-    return [];
-  }
+  const raw = await AsyncStorage.getItem(PENDING_LEAVES_KEY);
+  return raw ? (JSON.parse(raw) as PendingLeaveRecord[]) : [];
 }
 
 async function savePendingLeaves(list: PendingLeaveRecord[]): Promise<void> {
@@ -45,23 +43,43 @@ async function savePendingLeaves(list: PendingLeaveRecord[]): Promise<void> {
 /**
  * Retries any offline-queued leave requests on app startup or reconnect.
  */
-export async function flushPendingLeaves(): Promise<void> {
+// Serialize updates so a reconnect cannot overwrite a newly queued leave.
+let writes = Promise.resolve();
+function changeLeaves(edit: (items: PendingLeaveRecord[]) => PendingLeaveRecord[]) {
+  const next = writes.then(async () => savePendingLeaves(edit(await loadPendingLeaves())));
+  writes = next.catch(() => {});
+  return next;
+}
+
+let flushing: Promise<void> | null = null;
+export function flushPendingLeaves(): Promise<void> {
+  if (!flushing) flushing = deliverLeaves().finally(() => { flushing = null; });
+  return flushing;
+}
+
+function reportCleanup(result: { cleanupFailedCount?: number }) {
+  if (result.cleanupFailedCount) Alert.alert('Removal incomplete', 'You left the event, but some stored copies could not be deleted. Contact the host.');
+}
+
+async function deliverLeaves() {
   const pending = await loadPendingLeaves();
   if (pending.length === 0) return;
 
   const remaining: PendingLeaveRecord[] = [];
   for (const item of pending) {
     try {
-      await eventSyncApi.leaveEvent(item.token, item.eventId, item.uploadRetention);
+      reportCleanup(await eventSyncApi.leaveEvent(item.token, item.eventId, item.uploadRetention));
     } catch (err: any) {
       // Stop retrying on terminal auth/not-found errors; keep on network/5xx errors
-      if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+      if (err instanceof ApiError && err.status >= 400 && err.status < 500 && ![408, 429].includes(err.status)) {
+        Alert.alert('Offline leave could not be confirmed', 'Check your membership and any requested photo removal with the host.');
         continue;
       }
       remaining.push(item);
     }
   }
-  await savePendingLeaves(remaining);
+  const done = new Set(pending.filter(item => !remaining.includes(item)).map(item => item.token));
+  await changeLeaves(list => list.filter(item => !done.has(item.token)));
 }
 
 /**
@@ -73,7 +91,8 @@ export async function flushPendingLeaves(): Promise<void> {
  */
 export async function executeGuestLeave(
   session: GuestSession,
-  uploadRetention: 'keep' | 'withdraw' = 'keep'
+  uploadRetention: 'keep' | 'withdraw' = 'keep',
+  consentGranted = false
 ): Promise<{ ok: boolean; offlineQueued?: boolean; error?: string }> {
   const eventId = session.event.id;
 
@@ -84,23 +103,21 @@ export async function executeGuestLeave(
 
   let offlineQueued = false;
   try {
-    await eventSyncApi.leaveEvent(session.token, eventId, uploadRetention);
+    reportCleanup(await eventSyncApi.leaveEvent(session.token, eventId, uploadRetention));
   } catch (err: any) {
-    if (err instanceof ApiError && err.code === 'WITHDRAW_NOT_ALLOWED') {
+    if (err instanceof ApiError && err.status < 500 && ![401,404,408,429].includes(err.status) && !['SESSION_REVOKED','MEMBER_BANNED','MEMBERSHIP_REVOKED'].includes(err.code)) {
       // Roll back local halt so guest stays in event cleanly
-      await mobileSyncEngine.unhaltEvent(eventId);
+      await restoreAfterRefusal(session, consentGranted, mobileSyncEngine, startForegroundSync);
       return { ok: false, error: err.message };
     }
     // Network / offline error -> queue leave request for background retry, still complete local leave
-    if (!(err instanceof ApiError) || err.status >= 500) {
-      const pending = await loadPendingLeaves();
-      pending.push({
+    if (!(err instanceof ApiError) || err.status >= 500 || [408,429].includes(err.status)) {
+      await changeLeaves(items => [...items, {
         eventId,
         token: session.token,
         uploadRetention,
         createdAt: Date.now(),
-      });
-      await savePendingLeaves(pending);
+      }]);
       offlineQueued = true;
     }
   }

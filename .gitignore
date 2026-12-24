@@ -1,5 +1,7 @@
 node_modules/
 .env
+.env.staging
+backend/staging.local.ps1
 backend/data/
 mobile/.expo/
 mobile/dist/

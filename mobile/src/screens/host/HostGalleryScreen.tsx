@@ -52,7 +52,8 @@ export function HostGalleryScreen({ token, event, onShowQr }: Props) {
         style: 'destructive',
         onPress: async () => {
           try {
-            await eventSyncApi.deleteEventMedia(token, event.id, item.id);
+            const result = await eventSyncApi.deleteEventMedia(token, event.id, item.id);
+            if (result.cleanupFailedCount) Alert.alert('Removal incomplete', 'The item is hidden. The server will retry removing the stored copy. Check with the operator.');
             setMedia((prev) => prev.filter((m) => m.id !== item.id));
           } catch (err: any) {
             Alert.alert('Delete Failed', err?.message || 'Try again.');

@@ -1,3 +1,5 @@
+import * as SecureStore from 'expo-secure-store';
+import { createRenewal, type HostCredentials } from './renewal';
 import type {
   EndPreview,
   EventMemberRecord,
@@ -9,6 +11,14 @@ import type {
   UploadPhase,
 } from '../types';
 
+import { Alert } from 'react-native';
+let onHostExpired: ((token: string) => void) | undefined;
+export function watchHostExpiry(listener: (token: string) => void) {
+  onHostExpired = listener;
+  return () => { if (onHostExpired === listener) onHostExpired = undefined; };
+}
+
+let warnedAboutClock = false;
 const DEFAULT_API_URL = process.env.EXPO_PUBLIC_API_URL || 'http://localhost:4000';
 
 export class ApiError extends Error {
@@ -23,11 +33,36 @@ export class ApiError extends Error {
   }
 }
 
+const sessions = createRenewal(SecureStore, DEFAULT_API_URL,
+  token => requestOnce<HostCredentials>('/auth/host/refresh', { method: 'POST', token }),
+  token => requestOnce('/auth/host/logout', { method: 'POST', token }),
+  token => onHostExpired?.(token));
+
 async function apiRequest<T>(
   path: string,
   options: { method?: string; token?: string; body?: unknown; baseUrl?: string } = {}
 ): Promise<T> {
+  const handle = options.token;
+  if (!handle?.startsWith('hs_')) return requestOnce<T>(path, options);
+  const token = await sessions.access(handle);
+  try {
+    return await requestOnce<T>(path, { ...options, token });
+  } catch (err) {
+    if (!(err instanceof ApiError) || err.code !== 'HOST_SESSION_EXPIRED') throw err;
+    const renewed = await sessions.access(handle, token);
+    return requestOnce<T>(path, { ...options, token: renewed });
+  }
+}
+
+async function requestOnce<T>(
+  path: string,
+  options: { method?: string; token?: string; body?: unknown; baseUrl?: string } = {}
+): Promise<T> {
   const baseUrl = (options.baseUrl || DEFAULT_API_URL).replace(/\/$/, '');
+  if ((path.startsWith('/auth/host/') || options.token?.startsWith('hs_')) &&
+      !/^https:\/\//i.test(baseUrl) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(baseUrl)) {
+    throw new Error('Host sign-in requires an HTTPS API or local loopback.');
+  }
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
@@ -35,30 +70,45 @@ async function apiRequest<T>(
     headers.Authorization = `Bearer ${options.token}`;
   }
 
-  const res = await fetch(`${baseUrl}${path}`, {
-    method: options.method || 'GET',
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), path.endsWith('/export') ? 600000 : 90000);
+  try {
+    const res = await fetch(`${baseUrl}${path}`, {
+      method: options.method || 'GET',
+      headers,
+      signal: controller.signal,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
 
-  const payload = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new ApiError(
-      payload.error || `Request failed (${res.status})`,
-      res.status,
-      payload.code || 'REQUEST_ERROR'
-    );
+    const serverTime = Date.parse(res.headers.get('date') || '');
+    if (!warnedAboutClock && Math.abs(Date.now() - serverTime) > 120000) {
+      warnedAboutClock = true;
+      Alert.alert('Check your phone clock', 'Your clock differs from the server by over two minutes. Turn on automatic time before sharing photos.');
+    }
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new ApiError(
+        payload.error || `Request failed (${res.status})`,
+        res.status,
+        payload.code || 'REQUEST_ERROR'
+      );
+    }
+    return payload as T;
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error('Server took too long. Check the event before repeating this action.');
+    throw error;
+  } finally {
+    clearTimeout(timeout);
   }
-  return payload as T;
 }
 
 export const eventSyncApi = {
-  authenticateHost(email: string, displayName: string): Promise<HostSession> {
-    return apiRequest('/auth/host', {
-      method: 'POST',
-      body: { email, displayName },
-    });
+  async signInWithGoogle(idToken: string): Promise<HostSession> {
+    const pair = await requestOnce<HostCredentials>('/auth/host/google', { method: 'POST', body: { idToken } });
+    return sessions.login(pair);
   },
+  restoreHost: sessions.restore,
+  logoutHost: sessions.logout,
 
   createEvent(
     token: string,
@@ -129,6 +179,7 @@ export const eventSyncApi = {
     eventId: string,
     uploadRetention: 'keep' | 'withdraw' = 'keep'
   ): Promise<{
+    cleanupFailedCount?: number;
     memberStatus: string;
     alreadyLeft: boolean;
     cancelledAssetCount: number;
@@ -228,7 +279,7 @@ export const eventSyncApi = {
     );
   },
 
-  deleteEventMedia(token: string, eventId: string, mediaId: string): Promise<{ deleted: boolean; mediaId: string }> {
+  deleteEventMedia(token: string, eventId: string, mediaId: string): Promise<{ deleted: boolean; mediaId: string; cleanupFailedCount?: number }> {
     return apiRequest(`/events/${encodeURIComponent(eventId)}/media/${encodeURIComponent(mediaId)}`, {
       method: 'DELETE',
       token,
@@ -305,7 +356,7 @@ export const eventSyncApi = {
     eventId: string,
     memberId: string,
     options: { mediaAction?: 'keep' | 'hide' | 'delete'; reason?: string } = {}
-  ): Promise<{ member: EventMemberRecord; deletedMediaCount: number }> {
+  ): Promise<{ member: EventMemberRecord; deletedMediaCount: number; cleanupFailedCount?: number }> {
     return apiRequest(
       `/events/${encodeURIComponent(eventId)}/members/${encodeURIComponent(memberId)}/ban`,
       { method: 'POST', token, body: options }
@@ -328,7 +379,7 @@ export const eventSyncApi = {
     eventId: string,
     memberId: string,
     options: { mediaAction?: 'keep' | 'hide' | 'delete' } = {}
-  ): Promise<{ member: EventMemberRecord; deletedMediaCount: number }> {
+  ): Promise<{ member: EventMemberRecord; deletedMediaCount: number; cleanupFailedCount?: number }> {
     return apiRequest(
       `/events/${encodeURIComponent(eventId)}/members/${encodeURIComponent(memberId)}/remove`,
       { method: 'POST', token, body: options }

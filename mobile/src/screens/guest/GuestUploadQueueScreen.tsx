@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { View, Text, FlatList, TouchableOpacity, StyleSheet } from 'react-native';
+import { Alert, View, Text, FlatList, TouchableOpacity, StyleSheet } from 'react-native';
 import { mobileSyncEngine } from '../../services/mediaWatcher';
 import { toggleSyncPausedForSession } from '../../services/foregroundSyncService';
 import type { GuestSession, GuestSyncSettings, UploadQueueItem } from '../../types';
@@ -61,7 +61,8 @@ export function GuestUploadQueueScreen({ session, onSyncRoll }: Props) {
       <Text style={styles.sub}>
         {settings.syncPaused
           ? 'Sync paused — device camera photos taken now will not upload.'
-          : 'Auto-syncing device camera photos with exponential backoff.'}
+          : settings.autoWatchCameraRoll ? 'Watching the Camera album. Reopen the app to catch up after sleep.'
+          : 'Auto-Watch is off. Scan Roll queues eligible Camera files.'}
       </Text>
 
       <FlatList
@@ -94,7 +95,7 @@ export function GuestUploadQueueScreen({ session, onSyncRoll }: Props) {
                   {(item.sizeBytes / (1024 * 1024)).toFixed(2)} MB • Attempts: {item.attempts}
                 </Text>
                 <View style={styles.itemActions}>
-                  {(item.status === 'failed' || item.status === 'waiting_wifi') && (
+                  {item.status === 'failed' && (
                     <TouchableOpacity
                       onPress={async () => {
                         await mobileSyncEngine.retryItem(item.id);
@@ -105,7 +106,13 @@ export function GuestUploadQueueScreen({ session, onSyncRoll }: Props) {
                     </TouchableOpacity>
                   )}
                   {!isTerminal && (
-                    <TouchableOpacity onPress={() => mobileSyncEngine.excludeItem(item.id)}>
+                    <TouchableOpacity onPress={async () => {
+                      try {
+                        if (!(await mobileSyncEngine.excludeItem(item.id))) {
+                          Alert.alert('Too late to exclude', 'Confirmation has started or this file has already finished. Check your album.');
+                        }
+                      } catch { Alert.alert('Could not save exclusion', 'Pause sync and check available phone storage.'); }
+                    }}>
                       <Text style={styles.excludeLink}>Exclude</Text>
                     </TouchableOpacity>
                   )}

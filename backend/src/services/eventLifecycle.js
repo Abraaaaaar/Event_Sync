@@ -110,7 +110,7 @@ export function validatePresignLifecycle({
     };
   }
 
-  const capturedMs = capturedAt ? Date.parse(capturedAt) : nowMs;
+  const capturedMs = typeof capturedAt === 'string' ? Date.parse(capturedAt) : NaN;
   if (Number.isNaN(capturedMs)) {
     return {
       valid: false,

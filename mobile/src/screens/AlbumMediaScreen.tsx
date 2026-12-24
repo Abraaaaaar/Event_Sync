@@ -141,7 +141,8 @@ export function AlbumMediaScreen({
         style: 'destructive',
         onPress: async () => {
           try {
-            await eventSyncApi.deleteEventMedia(token, eventId, item.id);
+            const result = await eventSyncApi.deleteEventMedia(token, eventId, item.id);
+            if (result.cleanupFailedCount) Alert.alert('Removal incomplete', 'The item is hidden. The server will retry removing the stored copy. Check with the operator.');
             setMedia((prev) => prev.filter((m) => m.id !== item.id));
             setSelectedItem(null);
           } catch (err: any) {

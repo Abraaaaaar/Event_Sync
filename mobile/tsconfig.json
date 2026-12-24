@@ -4,8 +4,7 @@
     "strict": true,
     "allowJs": true,
     "esModuleInterop": true,
-    "skipLibCheck": true,
-    "baseUrl": "."
+    "skipLibCheck": true
   },
   "include": ["App.tsx", "src/**/*.ts", "src/**/*.tsx", "src/**/*.d.ts"]
 }

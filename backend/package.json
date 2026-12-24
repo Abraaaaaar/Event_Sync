@@ -10,5 +10,12 @@
   },
   "engines": {
     "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "google-auth-library": "^11.4.1",
+    "yazl": "^3.3.1"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4"
   }
 }

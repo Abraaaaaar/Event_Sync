@@ -29,7 +29,7 @@ export function GuestJoinScreen({ onJoined }: Props) {
 
   async function submitJoin(codeToUse: string) {
     const clean = codeToUse.replace(/^eventsync:\/\/join\//i, '').trim().toUpperCase();
-    if (clean.length < 4) {
+    if (!/^[A-HJ-NP-Z2-9]{6}$/.test(clean)) {
       Alert.alert('Invalid Code', 'Enter the 6-character invite code or scan the event QR code.');
       return;
     }

@@ -1,3 +1,6 @@
+import { eventSyncApi } from './api';
+import { SESSION_REVOKED_CODES } from './syncEngine';
+import { createSessionProbe } from './guestRecovery';
 import * as Notifications from 'expo-notifications';
 import * as TaskManager from 'expo-task-manager';
 import * as MediaLibrary from 'expo-media-library/legacy';
@@ -5,6 +8,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { AppState, Platform } from 'react-native';
 import {
   mobileSyncEngine,
+  notifySessionRevoked,
   requestMediaLibraryAccess,
   scanEventWindowMediaWithDiagnostics,
   type ScanDiagnostics,
@@ -40,6 +44,7 @@ let activeSession: GuestSession | null = null;
 let mediaLibSub: { remove(): void } | null = null;
 let appStateSub: { remove(): void } | null = null;
 let syncIntervalId: ReturnType<typeof setInterval> | null = null;
+const probeSession = createSessionProbe(eventSyncApi.getMe);
 let syncCycleInFlight = false;
 let lastScanDiag: ScanDiagnostics | null = null;
 let lastScanError: string | null = null;
@@ -142,6 +147,7 @@ async function loadActiveSession(): Promise<GuestSession | null> {
 }
 
 export async function updateActiveSyncSession(session: GuestSession): Promise<void> {
+  if (mobileSyncEngine.isEventHalted(session.event.id)) return;
   activeSession = session;
   await AsyncStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(session));
   const phase = session.event.upload_phase || 'open';
@@ -188,17 +194,34 @@ function detachAllWatchers() {
  * Safe to invoke from MediaLibrary.addListener, AppState, notification Resume, or manual Sync Roll.
  */
 export async function runBackgroundSyncCycle(
-  overrideSession?: GuestSession | null
+  overrideSession?: GuestSession | null, foreground = false
 ): Promise<ScanDiagnostics | null> {
   if (syncCycleInFlight) return lastScanDiag;
   syncCycleInFlight = true;
   try {
     await mobileSyncEngine.ensureInitialized();
-    const session = overrideSession || (await loadActiveSession());
-    if (!session || mobileSyncEngine.isEventHalted(session.event.id)) {
+    const original = overrideSession || (await loadActiveSession());
+    if (!original || mobileSyncEngine.isEventHalted(original.event.id)) {
       return null;
     }
 
+    let session: GuestSession = original;
+    const isCurrent = () => activeSession === original && !mobileSyncEngine.isEventHalted(original.event.id);
+    try {
+      const refreshed = await probeSession(original, foreground, isCurrent);
+      if (!refreshed || !isCurrent()) return null;
+      if (refreshed !== original) {
+        session = refreshed;
+        await updateActiveSyncSession(session);
+        if (activeSession !== session || mobileSyncEngine.isEventHalted(session.event.id)) return null;
+      }
+    } catch (error: any) {
+      if (isCurrent() && SESSION_REVOKED_CODES.has(error?.code)) {
+        await mobileSyncEngine.haltEvent(original.event.id);
+        await notifySessionRevoked(original.event.id, error.code, error.message);
+      }
+      return null;
+    }
     const settings = mobileSyncEngine.getSettings();
     const phase = session.event.upload_phase || 'open';
     const isClosed = phase === 'closed' || phase === 'archived';
@@ -217,10 +240,11 @@ export async function runBackgroundSyncCycle(
       try {
         const diag = await scanEventWindowMediaWithDiagnostics(
           session.event,
-          session.member?.capture_floor_at
+          session.member?.capture_floor_at,
+          true
         );
         lastScanDiag = diag;
-        lastScanError = diag.errors.length > 0 ? diag.errors[0] : null;
+        lastScanError = diag.errors.length ? diag.errors.length + ' scan errors. First: ' + diag.errors[0] : null;
       } catch (err: any) {
         lastScanError = err?.message || 'Camera roll scan failed';
       }
@@ -251,7 +275,7 @@ export async function ensureBackgroundSyncWatchersActive(session: GuestSession):
   if (!appStateSub) {
     appStateSub = AppState.addEventListener('change', (state) => {
       if (state === 'active' && activeSession && !mobileSyncEngine.getSettings().syncPaused) {
-        runBackgroundSyncCycle(activeSession).catch(() => {});
+        runBackgroundSyncCycle(activeSession, true).catch(() => {});
       }
     });
   }
@@ -380,7 +404,7 @@ export async function restoreForegroundSyncIfActive(): Promise<void> {
     if (!session || mobileSyncEngine.isEventHalted(session.event.id)) return;
     await ensureBackgroundSyncWatchersActive(session);
     if (!mobileSyncEngine.getSettings().syncPaused) {
-      runBackgroundSyncCycle(session).catch(() => {});
+      runBackgroundSyncCycle(session, true).catch(() => {});
     }
   } catch {
     // non-fatal boot recovery
@@ -402,7 +426,10 @@ export async function startForegroundSync(session: GuestSession): Promise<boolea
 
     await ensureBackgroundSyncWatchersActive(session);
 
-    if (finalStatus !== 'granted') return false;
+    if (finalStatus !== 'granted') {
+      runBackgroundSyncCycle(session).catch(() => {});
+      return false;
+    }
 
     await displayForegroundNotification(
       {

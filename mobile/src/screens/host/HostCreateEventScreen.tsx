@@ -1,3 +1,4 @@
+import { googleHostSession } from '../../services/hostSession';
 import React, { useState } from 'react';
 import {
   View,
@@ -14,6 +15,7 @@ import { eventSyncApi } from '../../services/api';
 import type { EventRecord, HostSession } from '../../types';
 
 interface Props {
+  session: HostSession;
   onEventCreated: (params: {
     session: HostSession;
     event: EventRecord;
@@ -22,9 +24,7 @@ interface Props {
   }) => void;
 }
 
-export function HostCreateEventScreen({ onEventCreated }: Props) {
-  const [hostEmail, setHostEmail] = useState('host@example.com');
-  const [hostName, setHostName] = useState('Event Host');
+export function HostCreateEventScreen({ session, onEventCreated }: Props) {
   const [title, setTitle] = useState('');
   const [durationHours, setDurationHours] = useState('4');
   const [quotaGb, setQuotaGb] = useState('5');
@@ -53,7 +53,6 @@ export function HostCreateEventScreen({ onEventCreated }: Props) {
 
     setLoading(true);
     try {
-      const session = await eventSyncApi.authenticateHost(hostEmail.trim(), hostName.trim());
       const created = await eventSyncApi.createEvent(session.token, {
         title: title.trim(),
         startsAt,
@@ -83,24 +82,7 @@ export function HostCreateEventScreen({ onEventCreated }: Props) {
         Define the active window and privacy rules. Guests automatically get their own isolated album.
       </Text>
 
-      <Text style={styles.label}>Host Email</Text>
-      <TextInput
-        style={styles.input}
-        value={hostEmail}
-        onChangeText={setHostEmail}
-        autoCapitalize="none"
-        keyboardType="email-address"
-        placeholder="you@domain.com"
-      />
-
-      <Text style={styles.label}>Host Name</Text>
-      <TextInput
-        style={styles.input}
-        value={hostName}
-        onChangeText={setHostName}
-        placeholder="Your name"
-      />
-
+      <Text>Signed in as {session.host.email}</Text>
       <Text style={styles.label}>Event Title</Text>
       <TextInput
         style={styles.input}
@@ -260,3 +242,45 @@ const styles = StyleSheet.create({
   buttonDisabled: { opacity: 0.5 },
   buttonText: { color: '#FFFFFF', fontSize: 15, fontWeight: '700' },
 });
+
+
+export function HostSignIn({ emailHint, onVerified }: {
+  emailHint?: string;
+  onVerified: (session: HostSession) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+
+  async function signIn() {
+    const webClientId = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID?.trim();
+    if (!webClientId) {
+      Alert.alert('Google Sign-In unavailable', 'This build needs a Google Web client ID.');
+      return;
+    }
+    setBusy(true);
+    try {
+      // Load the native module only when a host starts sign-in.
+      const { GoogleSignin } = await import('@react-native-google-signin/google-signin');
+      const session = await googleHostSession(GoogleSignin, webClientId, eventSyncApi.signInWithGoogle);
+      if (session) onVerified(session);
+    } catch (err: any) {
+      Alert.alert('Google Sign-In failed', err?.code === 'HOST_LINK_REQUIRED'
+        ? 'Your existing host account needs ownership review.'
+        : 'Check your connection and Google Sign-In setup, then try again.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <ScrollView contentContainerStyle={styles.container}>
+      <Text style={styles.heading}>Host sign-in</Text>
+      <Text style={styles.subtitle}>{emailHint ? 'Use the Google account for ' + emailHint :
+        'Sign in to create and manage events. Guests can join without an account.'}</Text>
+      <TouchableOpacity accessibilityRole="button" disabled={busy} onPress={signIn}
+        style={{ padding: 16, borderRadius: 24, borderWidth: 1, borderColor: '#747775', backgroundColor: '#fff' }}>
+        <Text style={{ textAlign: 'center', color: '#1f1f1f', fontWeight: '600' }}>Continue with Google</Text>
+      </TouchableOpacity>
+      {busy && <ActivityIndicator />}
+    </ScrollView>
+  );
+}

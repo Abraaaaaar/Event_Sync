@@ -1,6 +1,7 @@
 import * as MediaLibrary from 'expo-media-library/legacy';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Crypto from 'expo-crypto';
+import { cameraCandidate, cameraPages } from './cameraPolicy';
 import * as Network from 'expo-network';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { createSyncEngine } from './syncEngine';
@@ -13,6 +14,7 @@ export interface ScanDiagnostics {
   added: number;
   skippedPaused: number;
   skippedDuplicate: number;
+  skippedUnsupported: number;
   errors: string[];
   newestAssetTime: string | null;
   permissionAccess: string;
@@ -21,6 +23,9 @@ export interface ScanDiagnostics {
 type SessionRevokedHandler = (eventId: string, code: string, message?: string) => Promise<void> | void;
 let sessionRevokedListener: SessionRevokedHandler | null = null;
 
+export async function notifySessionRevoked(eventId: string, code: string, message?: string) {
+  await sessionRevokedListener?.(eventId, code, message);
+}
 export function setSessionRevokedHandler(handler: SessionRevokedHandler | null) {
   sessionRevokedListener = handler;
 }
@@ -51,31 +56,32 @@ async function ensureReadableCacheUri(
   assetId: string,
   ext: string
 ): Promise<string> {
-  const safeId = String(assetId).replace(/[^a-zA-Z0-9_-]/g, '_');
-  const dest = `${FileSystem.cacheDirectory}eventsync_${safeId}.${ext}`;
-
-  const cached = await FileSystem.getInfoAsync(dest);
-  if (cached.exists && 'size' in cached && Number(cached.size || 0) > 0) {
-    return dest;
-  }
-
-  if (
-    preferredUri.startsWith(FileSystem.cacheDirectory || '___') ||
-    preferredUri.startsWith(FileSystem.documentDirectory || '___')
-  ) {
-    return preferredUri;
-  }
-
+  const dest = cachePath(assetId, ext);
+  const partial = dest + '.' + Crypto.randomUUID() + '.part';
   try {
-    await FileSystem.copyAsync({ from: preferredUri, to: dest });
-    return dest;
-  } catch (err1) {
-    if (fallbackUri && fallbackUri !== preferredUri) {
-      await FileSystem.copyAsync({ from: fallbackUri, to: dest });
-      return dest;
+    try {
+      await FileSystem.copyAsync({ from: preferredUri, to: partial });
+    } catch (error) {
+      if (!fallbackUri || fallbackUri === preferredUri) throw error;
+      await deleteTempCacheFile(partial);
+      await FileSystem.copyAsync({ from: fallbackUri, to: partial });
     }
-    throw err1;
+    const copy = await FileSystem.getInfoAsync(partial);
+    const original = await FileSystem.getInfoAsync(preferredUri).catch(() => null);
+    if (!copy.exists || !copy.size || (original?.exists && original.size && original.size !== copy.size)) {
+      throw new Error('Incomplete file copy');
+    }
+    await deleteTempCacheFile(dest);
+    await FileSystem.moveAsync({ from: partial, to: dest });
+    return dest;
+  } finally {
+    await deleteTempCacheFile(partial);
   }
+}
+
+function cachePath(assetId: string, ext: string) {
+  if (!FileSystem.cacheDirectory) throw new Error('No temporary storage available');
+  return FileSystem.cacheDirectory + 'eventsync_' + String(assetId).replace(/[^a-zA-Z0-9_-]/g, '_') + '.' + ext;
 }
 
 /**
@@ -90,11 +96,7 @@ export async function hashLocalFile(localUri: string): Promise<string> {
       `${info.md5}:${size}`
     );
   }
-  const size = info.exists && 'size' in info ? Number(info.size || 0) : 0;
-  return Crypto.digestStringAsync(
-    Crypto.CryptoDigestAlgorithm.SHA256,
-    `${localUri}:${size}:${Date.now()}`
-  );
+  throw new Error('Cannot verify original. Please retry the scan.');
 }
 
 /**
@@ -146,6 +148,18 @@ export async function uploadFileToPresignedUrl({
 
 export const mobileSyncEngine = createSyncEngine({
   storage: AsyncStorage,
+  verifySource: async (item) => {
+    if (item.cameraAssetId && item.sourceModifiedAt) {
+      const live = await MediaLibrary.getAssetInfoAsync(item.cameraAssetId);
+      if (live.modificationTime !== item.sourceModifiedAt) {
+        throw new Error('Original was edited. Skipped the earlier copy.');
+      }
+    }
+    if (await hashLocalFile(item.localUri) !== item.sha256Hash) {
+      await deleteTempCacheFile(item.localUri);
+      throw new Error('Temporary file changed. Run Sync Roll to restore the original.');
+    }
+  },
   hashFile: hashLocalFile,
   requestPresign: (token, payload) => eventSyncApi.requestPresignedUpload(token, payload),
   uploadBinary: uploadFileToPresignedUrl,
@@ -153,11 +167,7 @@ export const mobileSyncEngine = createSyncEngine({
   onUploadConfirmed: async (item) => {
     await deleteTempCacheFile(item.localUri);
   },
-  onSessionRevoked: async (eventId, code, message) => {
-    if (sessionRevokedListener) {
-      await sessionRevokedListener(eventId, code, message);
-    }
-  },
+  onSessionRevoked: notifySessionRevoked,
   getNetworkState: async () => {
     const state = await Network.getNetworkStateAsync();
     return {
@@ -166,11 +176,6 @@ export const mobileSyncEngine = createSyncEngine({
     };
   },
 });
-
-function normalizeTimestampMs(raw?: number): number {
-  if (!raw || !Number.isFinite(raw) || raw <= 0) return 0;
-  return raw < 1e12 ? raw * 1000 : raw;
-}
 
 export async function requestMediaLibraryAccess(): Promise<{ granted: boolean; accessPrivileges: string }> {
   const existing = await MediaLibrary.getPermissionsAsync(false, ['photo', 'video']);
@@ -181,21 +186,25 @@ export async function requestMediaLibraryAccess(): Promise<{ granted: boolean; a
   return { granted: Boolean(req.granted), accessPrivileges: String(req.accessPrivileges || 'none') };
 }
 
-/**
- * Scans recent camera roll sorted by modificationTime (DATE_MODIFIED DESC).
- * Strictly enforces [max(starts_at, capture_floor_at), effective_end + 120s] WITHOUT clamping timestamps.
- */
-export async function scanEventWindowMediaWithDiagnostics(
-  event: EventRecord,
-  captureFloorAt?: string | null
-): Promise<ScanDiagnostics> {
+const scans = new Map<string, Promise<ScanDiagnostics>>();
+
+export function scanEventWindowMediaWithDiagnostics(event: EventRecord, captureFloorAt?: string | null, automatic = false) {
+  const existing = scans.get(event.id);
+  if (existing) return existing;
+  const scan = scanCamera(event, captureFloorAt, automatic).finally(() => scans.delete(event.id));
+  scans.set(event.id, scan);
+  return scan;
+}
+
+async function scanCamera(event: EventRecord, captureFloorAt: string | null | undefined, automatic: boolean): Promise<ScanDiagnostics> {
+  await mobileSyncEngine.ensureInitialized();
   if (mobileSyncEngine.isEventHalted(event.id)) {
     return {
       scanned: 0,
       inWindow: 0,
       added: 0,
       skippedPaused: 0,
-      skippedDuplicate: 0,
+      skippedDuplicate: 0, skippedUnsupported: 0,
       errors: [],
       newestAssetTime: null,
       permissionAccess: 'halted',
@@ -211,77 +220,84 @@ export async function scanEventWindowMediaWithDiagnostics(
   const floorMs = captureFloorAt ? Date.parse(captureFloorAt) : 0;
   const minMs = Math.max(startsMs, Number.isNaN(floorMs) ? 0 : floorMs);
   const effEndIso = event.effective_end || event.ended_at || event.ends_at;
-  const maxMs = Date.parse(effEndIso) + 120 * 1000;
-
-  const page = await MediaLibrary.getAssetsAsync({
-    first: 30,
-    mediaType: [MediaLibrary.MediaType?.photo || 'photo', MediaLibrary.MediaType?.video || 'video'] as any,
-    sortBy: [[MediaLibrary.SortBy?.modificationTime || 'modificationTime', false]] as any,
-  });
-
+  const maxMs = Date.parse(effEndIso);
+  const album = await MediaLibrary.getAlbumAsync('Camera');
+  if (!album) throw new Error('Camera album unavailable. Check photo permissions. Other albums are skipped.');
   const diag: ScanDiagnostics = {
-    scanned: page.assets.length,
-    inWindow: 0,
-    added: 0,
-    skippedPaused: 0,
-    skippedDuplicate: 0,
-    errors: [],
-    newestAssetTime: null,
-    permissionAccess: perm.accessPrivileges,
+    scanned: 0, inWindow: 0, added: 0, skippedPaused: 0, skippedDuplicate: 0, skippedUnsupported: 0,
+    errors: [], newestAssetTime: null, permissionAccess: perm.accessPrivileges,
   };
-
-  for (const asset of page.assets) {
-    const cMs = normalizeTimestampMs(asset.creationTime);
-    const mMs = normalizeTimestampMs(asset.modificationTime);
-    const bestMs = Math.max(cMs, mMs);
-
-    if (!diag.newestAssetTime && bestMs > 0) {
-      diag.newestAssetTime = new Date(bestMs).toLocaleTimeString();
-    }
-
-    if (bestMs < minMs || bestMs > maxMs) {
-      continue;
-    }
-    diag.inWindow++;
-
-    try {
-      const info = await MediaLibrary.getAssetInfoAsync(asset);
-      const ext = asset.mediaType === 'video' ? 'mp4' : 'jpg';
-      const preferred = asset.uri && asset.uri.startsWith('content://') ? asset.uri : (info.localUri || asset.uri);
-      const fallback = preferred === asset.uri ? info.localUri : asset.uri;
-
-      const readableUri = await ensureReadableCacheUri(preferred, fallback, asset.id, ext);
-      const fileInfo = await FileSystem.getInfoAsync(readableUri);
-      const sizeBytes = fileInfo.exists && 'size' in fileInfo ? Number(fileInfo.size || 0) : 0;
-      if (sizeBytes <= 0) {
-        diag.errors.push(`${asset.filename}: 0 bytes`);
+  const stopped = () => mobileSyncEngine.isEventHalted(event.id) || mobileSyncEngine.getSettings().syncPaused ||
+    (automatic && !mobileSyncEngine.getSettings().autoWatchCameraRoll);
+  const previous = new Map(mobileSyncEngine.getQueue(event.id).map(q => [q.localUri, q]));
+  const pages = cameraPages((after?: string) => MediaLibrary.getAssetsAsync({
+    album, first: 60, after, createdAfter: minMs - 1, createdBefore: maxMs + 1,
+    mediaType: ['photo', 'video'], sortBy: [['creationTime', false]],
+  }));
+  for await (const assets of pages) {
+    for (const asset of assets as MediaLibrary.Asset[]) {
+      if (stopped()) return diag;
+      diag.scanned++;
+      const candidate = cameraCandidate(asset, minMs, maxMs);
+      if (!candidate) {
+        diag.skippedUnsupported++;
         continue;
       }
-
-      const mimeType = asset.mediaType === 'video' ? 'video/mp4' : 'image/jpeg';
-
-      const result = await mobileSyncEngine.enqueueMedia({
-        event,
-        localUri: readableUri,
-        filename: asset.filename || `camera_${asset.id}.${ext}`,
-        mimeType,
-        sizeBytes,
-        capturedAt: new Date(bestMs).toISOString(),
-        captureFloorAt,
-      });
-
-      if (result.enqueued) {
-        diag.added++;
-      } else if (result.reason === 'CAPTURED_WHILE_PAUSED') {
-        diag.skippedPaused++;
-      } else if (result.reason === 'DUPLICATE_HASH' || result.reason === 'ALREADY_IN_QUEUE') {
-        diag.skippedDuplicate++;
+      const { ms, ext, mime } = candidate;
+      if (!diag.newestAssetTime) diag.newestAssetTime = new Date(ms).toLocaleString();
+      diag.inWindow++;
+      try {
+        const path = cachePath(asset.id, ext);
+        const prior = previous.get(path);
+        if (prior && prior.status !== 'cancelled') {
+          if (!['queued', 'waiting_wifi', 'failed'].includes(prior.status)) {
+            diag.skippedDuplicate++;
+            continue;
+          }
+          const file = await FileSystem.getInfoAsync(path);
+          if (file.exists && file.size === prior.sizeBytes) {
+            diag.skippedDuplicate++;
+            continue;
+          }
+        }
+        const info = await MediaLibrary.getAssetInfoAsync(asset);
+        const local = info.localUri || asset.uri;
+        if (local.startsWith('file:') && !/\/DCIM\/Camera\/[^/]+$/i.test(local)) {
+          diag.skippedUnsupported++;
+          continue;
+        }
+        const source = asset.uri.startsWith('content://') ? asset.uri :
+          await MediaLibrary.getAssetContentUriAsync(asset).catch(() => local);
+        const uri = await ensureReadableCacheUri(source, source === local ? asset.uri : local, asset.id, ext);
+        const copy = await FileSystem.getInfoAsync(uri);
+        if (!copy.exists || !copy.size) throw new Error('Copy unavailable');
+        if (prior && prior.status !== 'cancelled') {
+          if (await hashLocalFile(uri) !== prior.sha256Hash) {
+            await deleteTempCacheFile(uri);
+            throw new Error('Original changed. Skipped replacement.');
+          }
+          await mobileSyncEngine.retryItem(prior.id);
+          continue;
+        }
+        if (stopped()) {
+          await deleteTempCacheFile(uri);
+          return diag;
+        }
+        const result = await mobileSyncEngine.enqueueMedia({
+          event, localUri: uri, filename: asset.filename, mimeType: mime, sizeBytes: copy.size,
+          capturedAt: new Date(ms).toISOString(), captureFloorAt, cameraAssetId: asset.id, sourceModifiedAt: asset.modificationTime,
+        });
+        if (result.enqueued) diag.added++;
+        else {
+          if (result.reason !== 'ALREADY_IN_QUEUE') await deleteTempCacheFile(uri);
+          if (result.reason === 'CAPTURED_WHILE_PAUSED') diag.skippedPaused++;
+          else diag.skippedDuplicate++;
+        }
+      } catch (err: any) {
+        diag.errors.push(`${asset.filename || asset.id}: ${err?.message || 'unreadable'}`);
       }
-    } catch (err: any) {
-      diag.errors.push(`${asset.filename || asset.id}: ${err?.message || 'unreadable'}`);
     }
   }
-
   return diag;
 }
 

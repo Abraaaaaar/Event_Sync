@@ -11,7 +11,7 @@
       "bundleIdentifier": "com.eventsync.app",
       "infoPlist": {
         "NSCameraUsageDescription": "EventSync uses the camera solely to scan event QR invite codes.",
-        "NSPhotoLibraryUsageDescription": "EventSync reads photos and videos captured strictly inside the active event time window so they sync automatically."
+        "NSPhotoLibraryUsageDescription": "EventSync checks your Camera album for items dated within the event window so you can share them."
       }
     },
     "android": {
@@ -34,6 +34,7 @@
       ]
     },
     "plugins": [
+      "expo-secure-store",
       [
         "expo-camera",
         {
@@ -43,7 +44,7 @@
       [
         "expo-media-library",
         {
-          "photosPermission": "Allow EventSync to read event-window photos and videos for background sync.",
+          "photosPermission": "Allow EventSync to check the Camera album for photos and videos dated within this event.",
           "isAccessMediaLocationEnabled": true
         }
       ],

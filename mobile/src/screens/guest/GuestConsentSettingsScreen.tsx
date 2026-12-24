@@ -38,7 +38,8 @@ export function GuestConsentSettingsScreen({ session, isOnboarding = false, onCo
 
   async function toggleSetting<K extends keyof GuestSyncSettings>(key: K, value: GuestSyncSettings[K]) {
     if (key === 'syncPaused') {
-      await toggleSyncPausedForSession(session, Boolean(value));
+      if (isOnboarding) await mobileSyncEngine.setSyncPaused(Boolean(value), session.event.id);
+      else await toggleSyncPausedForSession(session, Boolean(value));
       return;
     }
     const updated = await mobileSyncEngine.updateSettings({ [key]: value });
@@ -54,7 +55,7 @@ export function GuestConsentSettingsScreen({ session, isOnboarding = false, onCo
     setLeaving(true);
     try {
       const retention = canWithdraw && withdrawUploads ? 'withdraw' : 'keep';
-      const res = await executeGuestLeave(session, retention);
+      const res = await executeGuestLeave(session, retention, !isOnboarding);
       if (!res.ok) {
         Alert.alert('Could Not Leave', res.error || 'Please try again.');
         return;
@@ -67,6 +68,8 @@ export function GuestConsentSettingsScreen({ session, isOnboarding = false, onCo
           : `You left "${session.event.title}".`
       );
       onLeftEvent();
+    } catch {
+      Alert.alert('Could Not Leave', 'Check your connection and phone storage, then try again.');
     } finally {
       setLeaving(false);
     }
@@ -82,8 +85,11 @@ export function GuestConsentSettingsScreen({ session, isOnboarding = false, onCo
         <Text style={styles.windowText}>Starts: {new Date(session.event.starts_at).toLocaleString()}</Text>
         <Text style={styles.windowText}>Ends: {new Date(session.event.effective_end || session.event.ends_at).toLocaleString()}</Text>
         <Text style={styles.windowNote}>
-          EventSync never uploads photos taken before or after this window. Your photos go into your own dedicated
-          album.
+          After you agree, Auto-Watch shares eligible files from the Camera album using the
+          capture time reported by your phone. Files copied into Camera can also qualify.
+          Other albums are skipped. Turn off Auto-Watch to scan manually. Reopen EventSync
+          if Android suspends it. Pause stops transfers where possible. Files already
+          confirming may finish.
         </Text>
       </View>
 
@@ -120,11 +126,15 @@ export function GuestConsentSettingsScreen({ session, isOnboarding = false, onCo
         <Switch value={settings.autoWatchCameraRoll} onValueChange={(v) => toggleSetting('autoWatchCameraRoll', v)} />
       </View>
 
-      <TouchableOpacity style={styles.continueBtn} onPress={onContinue}>
+      <TouchableOpacity style={styles.continueBtn} disabled={leaving} onPress={onContinue}>
         <Text style={styles.continueText}>{isOnboarding ? 'Agree & Open Event Manager' : 'Back to Event Manager'}</Text>
       </TouchableOpacity>
 
-      {!isOnboarding && (
+      {isOnboarding ? (
+        <TouchableOpacity style={styles.leaveBtn} disabled={leaving} onPress={() => setLeaveModalOpen(true)}>
+          <Text style={styles.leaveBtnText}>Decline &amp; Leave Event</Text>
+        </TouchableOpacity>
+      ) : (
         <View style={styles.dangerZone}>
           <TouchableOpacity style={styles.leaveBtn} onPress={() => setLeaveModalOpen(true)}>
             <Text style={styles.leaveBtnText}>

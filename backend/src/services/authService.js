@@ -56,6 +56,7 @@ export function createAuthService(secret) {
     if (typeof payload.exp === 'number' && payload.exp < now) {
       throw new Error('Token expired');
     }
+    if (payload.role !== 'guest') throw new Error('Sign in with Google again.');
     return payload;
   }
 
@@ -67,9 +68,6 @@ export function createAuthService(secret) {
   }
 
   return {
-    signHostToken(host) {
-      return signToken({ sub: host.id, email: host.email, role: 'host' }, 86400 * 14);
-    },
     signGuestToken(member, event, album = null) {
       return signToken(
         {

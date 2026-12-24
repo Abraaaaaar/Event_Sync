@@ -25,6 +25,7 @@ function pickAvatarColor(seed) {
 function createEmptyState() {
   return {
     hosts: [],
+    hostSessions: [],
     events: [],
     members: [],
     guestAlbums: [],
@@ -52,6 +53,9 @@ export function createLocalRepository(dbPath = ':memory:') {
   if (persistToDisk && fs.existsSync(dbPath)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(dbPath, 'utf8'));
+      if (!parsed || !Array.isArray(parsed.events) || !Array.isArray(parsed.hosts)) {
+        throw new Error('Unexpected database structure');
+      }
       state = {
         ...createEmptyState(),
         ...parsed,
@@ -59,15 +63,39 @@ export function createLocalRepository(dbPath = ':memory:') {
         members: parsed.members || parsed.participants || [],
         guestAlbums: parsed.guestAlbums || [],
       };
-    } catch {
-      state = createEmptyState();
+    } catch (cause) {
+      throw new Error('Cannot load event database. Preserve the file and restore a verified backup before restarting.', { cause });
     }
   }
 
+  // Coalesce changes pending during an earlier save. Never let an older snapshot
+  // finish after a newer one. Each caller awaits the batch containing its change.
+  let writing = Promise.resolve();
+  let pending;
   function flush() {
     if (!persistToDisk) return;
-    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-    fs.writeFileSync(dbPath, JSON.stringify(state, null, 2), 'utf8');
+    if (!pending) {
+      pending = writing.then(async () => {
+        pending = undefined;
+        const snapshot = JSON.stringify(state);
+        await fs.promises.mkdir(path.dirname(dbPath), { recursive: true });
+        const temp = dbPath + '.' + crypto.randomUUID() + '.tmp';
+        try {
+          const file = await fs.promises.open(temp, 'wx');
+          try {
+            await file.writeFile(snapshot);
+            await file.sync();
+          } finally {
+            await file.close();
+          }
+          await fs.promises.rename(temp, dbPath);
+        } finally {
+          await fs.promises.rm(temp, { force: true });
+        }
+      });
+      writing = pending.catch(() => {});
+    }
+    return pending;
   }
 
   function recalcAlbumAndEvent(eventId, albumId) {
@@ -130,19 +158,44 @@ export function createLocalRepository(dbPath = ':memory:') {
   }
 
   return {
-    async upsertHost({ email, displayName }) {
+    async addHostSession(row, now) {
+      state.hostSessions = state.hostSessions.filter(item => item.refresh_until > now);
+      state.hostSessions.push(row);
+      await flush();
+    },
+    async hostAccess(hash, now) {
+      return state.hostSessions.find(item => item.access_hash === hash && item.access_until > now);
+    },
+    async hostRefresh(hash, now) {
+      const row = state.hostSessions.find(item => item.refresh_hash === hash && item.refresh_until > now);
+      if (row) return { ...row, host: state.hosts.find(host => host.id === row.host_id) };
+    },
+    async rotateHostSession(hash, fields, now) {
+      const row = state.hostSessions.find(item => item.refresh_hash === hash && item.refresh_until > now);
+      if (!row) return false;
+      Object.assign(row, fields);
+      await flush();
+      return true;
+    },
+    async removeHostSession(field, hash) {
+      state.hostSessions = state.hostSessions.filter(item => item[field] !== hash);
+      await flush();
+    },
+
+    async upsertHost({ id, email, displayName }) {
       const normalized = String(email).trim().toLowerCase();
-      let host = state.hosts.find((h) => h.email === normalized);
+      let host = (id && state.hosts.find(h => h.id === id)) ||
+        state.hosts.find(h => h.email === normalized);
       if (!host) {
         host = {
-          id: crypto.randomUUID(),
+          id: id || crypto.randomUUID(),
           email: normalized,
           display_name: displayName || normalized.split('@')[0],
           plan_tier: 'free',
           created_at: new Date().toISOString(),
         };
         state.hosts.push(host);
-        flush();
+        await flush();
       }
       return host;
     },
@@ -170,7 +223,7 @@ export function createLocalRepository(dbPath = ':memory:') {
         ...eventData,
       };
       state.events.push(event);
-      flush();
+      await flush();
       return event;
     },
 
@@ -205,7 +258,7 @@ export function createLocalRepository(dbPath = ':memory:') {
         event.last_exported_at = patch.last_exported_at;
       }
       event.updated_at = new Date().toISOString();
-      flush();
+      await flush();
       return event;
     },
 
@@ -226,7 +279,7 @@ export function createLocalRepository(dbPath = ':memory:') {
       event.end_mode = mode;
       event.upload_flush_deadline = flushDeadlineIso;
       event.updated_at = endedIso;
-      flush();
+      await flush();
       return { event, alreadyEnded: false };
     },
 
@@ -240,7 +293,7 @@ export function createLocalRepository(dbPath = ':memory:') {
       event.status = 'archived';
       event.archived_at = nowIso;
       event.updated_at = nowIso;
-      flush();
+      await flush();
       return { event, alreadyArchived: false };
     },
 
@@ -287,7 +340,7 @@ export function createLocalRepository(dbPath = ':memory:') {
           }
           existing.last_seen_at = nowIso;
           const album = ensureAlbumForMember(existing);
-          flush();
+          await flush();
           return { member: existing, album, rejoined: false };
         }
         // Rejoining after having left
@@ -307,7 +360,7 @@ export function createLocalRepository(dbPath = ':memory:') {
           existing.display_name = displayName.trim().slice(0, 60);
         }
         const album = ensureAlbumForMember(existing);
-        flush();
+        await flush();
         return { member: existing, album, rejoined: true };
       }
 
@@ -345,7 +398,7 @@ export function createLocalRepository(dbPath = ':memory:') {
       };
       state.members.push(member);
       const album = ensureAlbumForMember(member);
-      flush();
+      await flush();
       return { member, album, rejoined: false };
     },
 
@@ -380,7 +433,7 @@ export function createLocalRepository(dbPath = ':memory:') {
       if (!member) return null;
       member.last_seen_at = new Date().toISOString();
       member.pending_queue_count = Math.max(0, Number(pendingQueueCount || 0));
-      flush();
+      await flush();
       return member;
     },
 
@@ -433,7 +486,7 @@ export function createLocalRepository(dbPath = ':memory:') {
 
       const album = await this.getAlbumByMemberId(memberId);
       recalcAlbumAndEvent(eventId, album?.id);
-      flush();
+      await flush();
 
       const retainedAssetCount = state.mediaAssets.filter(
         (a) => a.member_id === memberId && a.event_id === eventId && isCountedAsset(a)
@@ -492,7 +545,7 @@ export function createLocalRepository(dbPath = ':memory:') {
 
       if (action === 'mute') {
         member.uploads_muted = Boolean(uploadsMuted);
-        flush();
+        await flush();
         return { member, deletedStorageKeys };
       }
 
@@ -504,7 +557,7 @@ export function createLocalRepository(dbPath = ':memory:') {
           member.ban_reason = null;
           member.left_at = nowIso;
           member.session_version = Number(member.session_version || 1) + 1;
-          flush();
+          await flush();
         }
         return { member, deletedStorageKeys };
       }
@@ -550,7 +603,7 @@ export function createLocalRepository(dbPath = ':memory:') {
 
       const album = await this.getAlbumByMemberId(memberId);
       recalcAlbumAndEvent(eventId, album?.id);
-      flush();
+      await flush();
       return { member, deletedStorageKeys };
     },
 
@@ -604,7 +657,7 @@ export function createLocalRepository(dbPath = ':memory:') {
         error_message: null,
         recorded_at: nowIso,
       });
-      flush();
+      await flush();
       return asset;
     },
 
@@ -618,7 +671,7 @@ export function createLocalRepository(dbPath = ':memory:') {
       if (asset.upload_status === 'presigned' || asset.upload_status === 'uploading') {
         asset.upload_status = 'cancelled';
         asset.cancelled_reason = reason;
-        flush();
+        await flush();
       }
       return asset;
     },
@@ -665,7 +718,7 @@ export function createLocalRepository(dbPath = ':memory:') {
         error_message: null,
         recorded_at: asset.confirmed_at,
       });
-      flush();
+      await flush();
       return enrichMedia(asset);
     },
 
@@ -762,12 +815,12 @@ export function createLocalRepository(dbPath = ':memory:') {
         if (!asset.featured_at) {
           asset.featured_at = new Date().toISOString();
           asset.featured_by = hostId || null;
-          flush();
+          await flush();
         }
       } else if (asset.featured_at) {
         asset.featured_at = null;
         asset.featured_by = null;
-        flush();
+        await flush();
       }
       return enrichMedia(asset);
     },
@@ -783,7 +836,7 @@ export function createLocalRepository(dbPath = ':memory:') {
         asset.featured_by = null;
       }
       recalcAlbumAndEvent(eventId, asset.guest_album_id);
-      flush();
+      await flush();
       return enrichMedia(asset);
     },
 
@@ -818,7 +871,7 @@ export function createLocalRepository(dbPath = ':memory:') {
         asset.featured_at = null;
         asset.featured_by = null;
         recalcAlbumAndEvent(eventId, asset.guest_album_id);
-        flush();
+        await flush();
       }
       return asset;
     },

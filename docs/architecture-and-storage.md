@@ -31,7 +31,7 @@ eventsync-media/
 
 ## 2. Authentication & Token Model
 
-EventSync uses HMAC-SHA256 signed JWT-compatible tokens (or Supabase Auth JWTs in production):
+EventSync issues its own signed tokens. Verified host authentication remains pending. See the [cloud staging guide](cloud-staging.md) for current storage requirements.
 - **Host Token (`role: "host"`):** Contains `sub` (host ID) and `email`. Authorizes creating events, viewing the full host gallery, moderating/deleting media, and triggering bulk ZIP exports.
 - **Guest Token (`role: "guest"`):** Scoped strictly to `{ sub: participant_id, eventId, role: "guest" }`. Authorizes requesting presigned upload URLs and confirming uploads **only** for that `eventId` while the event is active.
 

@@ -368,3 +368,116 @@ describe('Mobile Resilient Upload Queue & Sync Engine', () => {
     assert.equal(engine.getPauseIntervals().every((p) => p.endMs !== null), true);
   });
 });
+
+describe('Guest control regressions', () => {
+  const file = {
+    event: activeEvent, capturedAt: activeEvent.starts_at, localUri: 'photo',
+    filename: 'photo.jpg', mimeType: 'image/jpeg', sizeBytes: 42,
+  };
+  async function setup(overrides = {}) {
+    const engine = createSyncEngine({
+      storage: createMemoryStorage(), hashFile: async uri => uri,
+      getNetworkState: async () => ({ isConnected: true, isWifi: true }),
+      requestPresign: async () => ({ mediaId: 'one' }),
+      uploadBinary: async () => {}, confirmUpload: async () => {}, ...overrides,
+    });
+    await engine.ensureInitialized();
+    return engine;
+  }
+
+  it('retains exclusions and sync preferences across restarts and renamed files', async () => {
+    const options = { storage: createMemoryStorage(), hashFile: async () => 'same' };
+    const engine = await setup(options);
+    const { item } = await engine.enqueueMedia(file);
+    await engine.excludeItem(item.id);
+    await engine.updateSettings({ autoWatchCameraRoll: false, wifiOnlyLargeVideos: false });
+    const next = await setup(options);
+    assert.equal(next.getSettings().autoWatchCameraRoll, false);
+    assert.equal(next.getSettings().wifiOnlyLargeVideos, false);
+    assert.equal((await next.enqueueMedia(file)).enqueued, false);
+    assert.equal((await next.enqueueMedia({ ...file, localUri: 'new-name' })).enqueued, false);
+  });
+
+  for (const action of ['pause', 'exclude']) {
+    it(action + ' interrupts an upload even if native cancellation resolves late', async () => {
+      let cancelled = false;
+      let confirmed = false;
+      const engine = await setup({
+        uploadBinary: async ({ registerAbort }) => {
+          registerAbort(() => { cancelled = true; });
+          if (action === 'pause') await engine.setSyncPaused(true, activeEvent.id);
+          else await engine.excludeItem(item.id);
+        },
+        confirmUpload: async () => { confirmed = true; },
+      });
+      const { item } = await engine.enqueueMedia(file);
+      await engine.processQueue({});
+      assert.ok(cancelled);
+      assert.equal(confirmed, false);
+      assert.equal(engine.getQueue()[0].status, action === 'pause' ? 'queued' : 'excluded');
+    });
+  }
+
+  it('does not claim exclusion after server confirmation begins', async () => {
+    let excluded;
+    const engine = await setup({ confirmUpload: async () => { excluded = await engine.excludeItem(item.id); } });
+    const { item } = await engine.enqueueMedia(file);
+    await engine.processQueue({});
+    assert.equal(excluded, false);
+    assert.equal(engine.getQueue()[0].status, 'completed');
+  });
+
+  for (const code of ['EVENT_EXPIRED', 'EVENT_NOT_FOUND', 'INVALID_CAPTURED_AT', 'INVALID_FILE_SIZE', 'INVALID_HASH', 'INVALID_STATE_TRANSITION']) {
+    it('never retries ' + code, async () => {
+      let calls = 0;
+      const engine = await setup({
+        requestPresign: async () => { calls++; throw Object.assign(Error(code), { code }); },
+      });
+      const { item } = await engine.enqueueMedia(file);
+      await engine.processQueue({});
+      assert.equal(engine.getQueue()[0].status, 'rejected');
+      assert.equal(await engine.retryItem(item.id), false);
+      await engine.processQueue({});
+      assert.equal(calls, 1);
+    });
+  }
+
+  for (const code of ['MEMBER_UPLOAD_MUTED', 'EVENT_QUOTA_EXCEEDED']) {
+    it('recovers automatically after ' + code, async () => {
+      let time = 1;
+      const engine = await setup({
+        nowFn: () => time,
+        requestPresign: async () => {
+          if (time === 1) throw Object.assign(Error('temporary'), { code });
+          return { mediaId: 'ok' };
+        },
+      });
+      await engine.enqueueMedia(file);
+      await engine.processQueue({});
+      assert.equal(engine.getQueue()[0].status, 'failed');
+      time += 31000;
+      assert.equal((await engine.processQueue({})).completed, 1);
+    });
+  }
+
+  it('rechecks Wi-Fi between consecutive videos', async () => {
+    let wifi = true;
+    const engine = await setup({
+      getNetworkState: async () => ({ isConnected: true, isWifi: wifi }),
+      uploadBinary: async () => { wifi = false; },
+    });
+    for (const localUri of ['one', 'two']) {
+      await engine.enqueueMedia({ ...file, localUri, mimeType: 'video/mp4', sizeBytes: 20000000 });
+    }
+    await engine.processQueue({});
+    assert.deepEqual(engine.getQueue().map(q => q.status), ['completed', 'waiting_wifi']);
+  });
+
+  it('restores pending uploads when a leave is refused', async () => {
+    const engine = await setup();
+    await engine.enqueueMedia(file);
+    await engine.haltEvent(activeEvent.id);
+    await engine.unhaltEvent(activeEvent.id);
+    assert.equal((await engine.processQueue({})).completed, 1);
+  });
+});

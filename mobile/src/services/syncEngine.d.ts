@@ -5,6 +5,7 @@ export interface SyncEngineConfig {
     getItem(key: string): Promise<string | null>;
     setItem(key: string, value: string): Promise<void>;
   };
+  verifySource?: (item: UploadQueueItem) => Promise<void>;
   hashFile: (localUri: string) => Promise<string>;
   requestPresign: (
     token: string,
@@ -45,6 +46,8 @@ export interface SyncEngine {
   setSyncPaused(paused: boolean, eventId?: string | null): Promise<GuestSyncSettings>;
   updateSettings(patch: Partial<GuestSyncSettings>): Promise<GuestSyncSettings>;
   enqueueMedia(input: {
+    cameraAssetId?: string;
+    sourceModifiedAt?: number;
     event: EventRecord;
     localUri: string;
     filename: string;

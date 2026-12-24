@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@react-native-async-storage/async-storage": "2.2.0",
+    "@react-native-google-signin/google-signin": "^17.0.0",
     "@react-navigation/native": "^6.1.18",
     "@react-navigation/native-stack": "^6.11.0",
     "expo": "~58.1.4",
@@ -21,6 +22,7 @@
     "expo-media-library": "~58.0.15",
     "expo-network": "~58.0.6",
     "expo-notifications": "~58.1.12",
+    "expo-secure-store": "~58.0.4",
     "expo-status-bar": "~58.0.6",
     "expo-task-manager": "~58.0.16",
     "react": "19.3.0",

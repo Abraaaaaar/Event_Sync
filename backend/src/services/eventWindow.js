@@ -14,7 +14,7 @@ export function validateEventWindow({ event, capturedAt, now = new Date(), grace
   const startsMs = Date.parse(event.starts_at);
   const endsMs = Date.parse(event.ends_at);
   const expiresMs = Date.parse(event.expires_at);
-  const capturedMs = capturedAt ? Date.parse(capturedAt) : nowMs;
+  const capturedMs = typeof capturedAt === 'string' ? Date.parse(capturedAt) : NaN;
 
   if (Number.isNaN(capturedMs)) {
     return { valid: false, code: 'INVALID_CAPTURED_AT', message: 'captured_at must be a valid ISO-8601 timestamp.' };

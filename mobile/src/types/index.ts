@@ -29,6 +29,8 @@ export interface EventRecord {
 }
 
 export interface HostSession {
+  refreshExpiresAt: number;
+  expiresAt: number;
   token: string;
   host: {
     id: string;
@@ -135,6 +137,8 @@ export type QueueStatus =
   | 'cancelled';
 
 export interface UploadQueueItem {
+  cameraAssetId?: string;
+  sourceModifiedAt?: number;
   id: string;
   eventId: string;
   localUri: string;

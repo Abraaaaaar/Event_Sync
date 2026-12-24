@@ -16,12 +16,17 @@ export const SESSION_REVOKED_CODES = new Set([
 
 export const TERMINAL_ITEM_CODES = new Set([
   'EVENT_ENDED',
+  'EVENT_EXPIRED',
+  'EVENT_NOT_FOUND',
+  'INVALID_CAPTURED_AT',
+  'INVALID_FILE_SIZE',
+  'INVALID_HASH',
+  'INVALID_STATE_TRANSITION',
   'CAPTURED_AFTER_EVENT_END',
   'CAPTURED_BEFORE_REJOIN',
   'BEFORE_EVENT_WINDOW',
   'AFTER_EVENT_WINDOW',
-  'MEMBER_UPLOAD_MUTED',
-  'EVENT_QUOTA_EXCEEDED',
+
   'UNSUPPORTED_MEDIA_TYPE',
   'FILE_TOO_LARGE',
 ]);
@@ -70,6 +75,7 @@ export function isCapturedDuringPause(capturedAtIso, pauseIntervals = [], nowMs 
 export function createSyncEngine({
   storage,
   hashFile,
+  verifySource,
   requestPresign,
   uploadBinary,
   confirmUpload,
@@ -91,6 +97,20 @@ export function createSyncEngine({
   let initialized = false;
   let processing = false;
   let activeAbortFn = null;
+  let current = null;
+  let confirming = false;
+  let initializing;
+  const preferencesKey = 'eventsync.preferences.v1';
+  const temporary = new Set(['MEMBER_UPLOAD_MUTED', 'EVENT_QUOTA_EXCEEDED']);
+
+  async function interrupt() {
+    if (!current || confirming) return;
+    if (current.status === 'uploading') {
+      current.status = 'queued';
+      current.progress = 0;
+    }
+    try { await activeAbortFn?.(); } catch { /* status guard still prevents confirmation */ }
+  }
   let activeEventId = null;
   let settings = {
     syncPaused: false,
@@ -139,6 +159,15 @@ export function createSyncEngine({
 
   return {
     async init() {
+      if (!initializing) initializing = this.load().catch(err => { initializing = null; throw err; });
+      return initializing;
+    },
+
+    async load() {
+      const prefs = JSON.parse((await storage.getItem(preferencesKey)) || '{}');
+      for (const key of ['wifiOnlyLargeVideos', 'autoWatchCameraRoll']) {
+        if (typeof prefs[key] === 'boolean') settings[key] = prefs[key];
+      }
       const rawQueue = await storage.getItem(QUEUE_STORAGE_KEY);
       const rawHashes = await storage.getItem(HASH_CACHE_KEY);
       const rawPauses = await storage.getItem(PAUSE_INTERVALS_KEY);
@@ -151,9 +180,22 @@ export function createSyncEngine({
       settings.syncPaused = pauseIntervals.some((p) => p.endMs == null);
 
       for (const item of queue) {
+        if (item.status === 'rejected' && temporary.has(item.errorCode)) {
+          item.status = 'failed';
+          item.attempts = maxAttempts;
+        }
         if (item.status === 'uploading' || item.status === 'hashing') {
           item.status = haltedEventIds.has(item.eventId) ? 'cancelled' : 'queued';
           item.progress = 0;
+        }
+      }
+      // Old builds accepted non-camera media. Re-discover pending items under the new policy.
+      if (verifySource) {
+        for (const item of queue) {
+          if (!item.cameraAssetId && ['queued', 'waiting_wifi', 'failed'].includes(item.status)) {
+            item.status = 'cancelled';
+            item.lastError = 'Old queue entry. Sync Roll will check the original again.';
+          }
         }
       }
       initialized = true;
@@ -190,8 +232,16 @@ export function createSyncEngine({
     },
 
     async unhaltEvent(eventId) {
+      await this.ensureInitialized();
       if (haltedEventIds.has(eventId)) {
         haltedEventIds.delete(eventId);
+        for (const item of queue) {
+          if (item.eventId === eventId && item.status === 'cancelled' && item.resumeStatus) {
+            item.status = item.resumeStatus;
+            delete item.resumeStatus;
+            item.lastError = null;
+          }
+        }
         await persist();
       }
     },
@@ -200,19 +250,15 @@ export function createSyncEngine({
      * Immediately halts all queueing and in-flight uploads for an event (used on Leave/Ban/Revoke).
      */
     async haltEvent(eventId) {
+      await this.ensureInitialized();
       haltedEventIds.add(eventId);
-      if (activeEventId === eventId && typeof activeAbortFn === 'function') {
-        try {
-          await activeAbortFn();
-        } catch {
-          // ignore cancel errors
-        }
-      }
+      if (activeEventId === eventId) await interrupt();
       for (const item of queue) {
         if (
           item.eventId === eventId &&
           ['queued', 'hashing', 'uploading', 'waiting_wifi', 'failed'].includes(item.status)
         ) {
+          item.resumeStatus = item.status === 'uploading' ? 'queued' : item.status;
           item.status = 'cancelled';
           item.progress = 0;
           item.nextRetryAt = null;
@@ -241,6 +287,7 @@ export function createSyncEngine({
 
     async setSyncPaused(paused, eventId = null) {
       applyPauseState(Boolean(paused), eventId);
+      if (paused) await interrupt();
       await persist();
       return { ...settings };
     },
@@ -250,12 +297,15 @@ export function createSyncEngine({
       settings = { ...settings, ...rest };
       if (typeof syncPaused === 'boolean') {
         applyPauseState(syncPaused);
+        if (syncPaused) await interrupt();
       }
+      const { wifiOnlyLargeVideos, autoWatchCameraRoll } = settings;
+      await storage.setItem(preferencesKey, JSON.stringify({ wifiOnlyLargeVideos, autoWatchCameraRoll }));
       await persist();
       return { ...settings };
     },
 
-    async enqueueMedia({ event, localUri, filename, mimeType, sizeBytes, capturedAt, captureFloorAt = null }) {
+    async enqueueMedia({ event, cameraAssetId, sourceModifiedAt, localUri, filename, mimeType, sizeBytes, capturedAt, captureFloorAt = null }) {
       if (haltedEventIds.has(event.id)) {
         return { enqueued: false, reason: 'EVENT_HALTED' };
       }
@@ -269,13 +319,14 @@ export function createSyncEngine({
       }
 
       const existingUri = queue.find(
-        (q) => q.eventId === event.id && q.localUri === localUri && q.status !== 'excluded' && q.status !== 'cancelled'
+        (q) => q.eventId === event.id && (q.localUri === localUri || (cameraAssetId && q.cameraAssetId === cameraAssetId)) && q.status !== 'cancelled'
       );
       if (existingUri) {
         return { enqueued: false, reason: 'ALREADY_IN_QUEUE', item: existingUri };
       }
 
       const sha256Hash = await hashFile(localUri);
+      if (haltedEventIds.has(event.id) || settings.syncPaused) return { enqueued: false, reason: 'INTERRUPTED' };
       const dedupeKey = `${event.id}:${sha256Hash}`;
       if (
         uploadedHashes.has(dedupeKey) ||
@@ -283,7 +334,6 @@ export function createSyncEngine({
           (q) =>
             q.eventId === event.id &&
             q.sha256Hash === sha256Hash &&
-            q.status !== 'excluded' &&
             q.status !== 'cancelled'
         )
       ) {
@@ -293,6 +343,8 @@ export function createSyncEngine({
       const item = {
         id: `q_${nowFn()}_${Math.floor(randomFn() * 1e6)}`,
         eventId: event.id,
+        cameraAssetId,
+        sourceModifiedAt,
         localUri,
         filename,
         mimeType,
@@ -316,7 +368,10 @@ export function createSyncEngine({
     async excludeItem(itemId) {
       const item = queue.find((q) => q.id === itemId);
       if (!item || ['completed', 'duplicate', 'rejected', 'cancelled'].includes(item.status)) return false;
+      if (item === current && confirming) return false;
       item.status = 'excluded';
+      item.progress = 0;
+      if (item === current) await interrupt();
       item.lastError = null;
       await persist();
       return true;
@@ -347,7 +402,7 @@ export function createSyncEngine({
       let rejected = 0;
 
       try {
-        const network = await getNetworkState();
+        let network = await getNetworkState();
         if (!network.isConnected) {
           return { processed: 0, skippedReason: 'OFFLINE' };
         }
@@ -361,6 +416,9 @@ export function createSyncEngine({
           if (item.attempts >= maxAttempts) continue;
           if (item.nextRetryAt && item.nextRetryAt > now) continue;
 
+          if (processed || deferredWifi) network = await getNetworkState();
+          if (!network.isConnected || settings.syncPaused) break;
+          if (haltedEventIds.has(item.eventId) || !['queued','waiting_wifi','failed'].includes(item.status)) continue;
           const isLargeVideo =
             String(item.mimeType || '').startsWith('video/') &&
             Number(item.sizeBytes || 0) >= settings.largeVideoThresholdBytes;
@@ -378,10 +436,14 @@ export function createSyncEngine({
           item.progress = 0.05;
           item.lastError = null;
           item.errorCode = null;
+          current = item;
           activeEventId = item.eventId;
           await persist();
 
           try {
+            if (item.status !== 'uploading') continue;
+            await verifySource?.(item);
+            if (item.status !== 'uploading') continue;
             const presign = await requestPresign(token, {
               eventId: item.eventId,
               filename: item.filename,
@@ -391,6 +453,7 @@ export function createSyncEngine({
               capturedAt: item.capturedAt,
             });
 
+            if (item.status !== 'uploading') continue;
             if (haltedEventIds.has(item.eventId)) {
               item.status = 'cancelled';
               item.progress = 0;
@@ -418,6 +481,7 @@ export function createSyncEngine({
               mimeType: item.mimeType,
               headers: presign.headers || { 'Content-Type': item.mimeType },
               onProgress: (ratio) => {
+                if (item.status !== 'uploading') return;
                 item.progress = Math.max(0.05, Math.min(0.95, ratio));
                 emit();
               },
@@ -426,6 +490,7 @@ export function createSyncEngine({
               },
             });
 
+            if (item.status !== 'uploading') continue;
             if (haltedEventIds.has(item.eventId)) {
               item.status = 'cancelled';
               item.progress = 0;
@@ -433,7 +498,9 @@ export function createSyncEngine({
               continue;
             }
 
+            confirming = true;
             await confirmUpload(token, { mediaId: presign.mediaId });
+            if (item.status !== 'uploading' || haltedEventIds.has(item.eventId)) continue;
 
             item.status = 'completed';
             item.progress = 1;
@@ -447,6 +514,7 @@ export function createSyncEngine({
           } catch (err) {
             const code = err?.code || null;
 
+            if (item.status !== 'uploading') continue;
             if (haltedEventIds.has(item.eventId)) {
               item.status = 'cancelled';
               item.progress = 0;
@@ -465,6 +533,16 @@ export function createSyncEngine({
               if (typeof onSessionRevoked === 'function') {
                 await onSessionRevoked(item.eventId, code, err?.message).catch(() => {});
               }
+              break;
+            }
+
+            if (temporary.has(code)) {
+              item.status = 'failed';
+              item.errorCode = code;
+              item.progress = 0;
+              item.lastError = err.message;
+              item.nextRetryAt = nowFn() + 30000;
+              await persist();
               break;
             }
 
@@ -495,6 +573,8 @@ export function createSyncEngine({
             failed++;
             await persist();
           } finally {
+            confirming = false;
+            current = null;
             activeAbortFn = null;
             activeEventId = null;
           }

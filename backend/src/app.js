@@ -1,3 +1,4 @@
+import { createHostAuth } from './services/hostAuth.js';
 import crypto from 'node:crypto';
 import { createAuthService } from './services/authService.js';
 import { validateMediaUploadConstraints } from './services/eventWindow.js';
@@ -8,7 +9,9 @@ import {
   validatePresignLifecycle,
 } from './services/eventLifecycle.js';
 import { createStorageService, sanitizeFilename } from './services/storageService.js';
-import { buildZipBuffer } from './services/zipExporter.js';
+import { pipeline } from 'node:stream/promises';
+import { createMediaCleanup } from './services/mediaCleanup.js';
+import { exportOriginals } from './services/zipExporter.js';
 import { createRepository } from './repositories/index.js';
 
 const INVITE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -40,19 +43,6 @@ async function readJsonBody(req, maxBytes = 1024 * 1024) {
   }
 }
 
-async function readRawBody(req, maxBytes = 550 * 1024 * 1024) {
-  const chunks = [];
-  let total = 0;
-  for await (const chunk of req) {
-    total += chunk.length;
-    if (total > maxBytes) {
-      throw Object.assign(new Error('Upload payload exceeds limit'), { statusCode: 413, code: 'PAYLOAD_TOO_LARGE' });
-    }
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks);
-}
-
 function sendJson(res, statusCode, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
@@ -71,20 +61,24 @@ function sendError(res, statusCode, code, error) {
 /**
  * Creates the EventSync HTTP request handler with injected config/repo/storage/auth.
  */
-export function createApp({ config, repo, storage, auth, nowFn = () => new Date() } = {}) {
+export function createApp({ config, repo, storage, auth, hostAuth = createHostAuth(config), nowFn = () => new Date() } = {}) {
   const repository = repo || createRepository(config);
   const storageService = storage || createStorageService(config);
+  const removeCopies = createMediaCleanup(storageService);
+  let readiness;
+  let nextProbe = 0;
   const authService = auth || createAuthService(config.authSecret);
 
-  function requireAuth(req, expectedRole) {
+  async function requireAuth(req, expectedRole) {
     const token = authService.extractBearer(req.headers.authorization);
     if (!token) {
       throw Object.assign(new Error('Missing Bearer token'), { statusCode: 401, code: 'UNAUTHORIZED' });
     }
     let claims;
     try {
-      claims = authService.verifyToken(token);
+      claims = token.startsWith('hs_') ? await hostAuth.lookup(token, repository) : authService.verifyToken(token);
     } catch (err) {
+      if (token.startsWith('hs_')) throw err;
       throw Object.assign(new Error(err.message), { statusCode: 401, code: 'UNAUTHORIZED' });
     }
     if (expectedRole && claims.role !== expectedRole) {
@@ -141,7 +135,7 @@ export function createApp({ config, repo, storage, auth, nowFn = () => new Date(
   }
 
   async function requireHostEvent(req, eventId) {
-    const claims = requireAuth(req, 'host');
+    const claims = await requireAuth(req, 'host');
     const event = await repository.getEventById(eventId);
     if (!event) {
       throw Object.assign(new Error('Event not found.'), { statusCode: 404, code: 'EVENT_NOT_FOUND' });
@@ -195,6 +189,19 @@ export function createApp({ config, repo, storage, auth, nowFn = () => new Date(
 
     try {
       // 0. Health Check
+      if (method === 'GET' && pathname === '/ready') {
+        if (!readiness || Date.now() >= nextProbe) {
+          nextProbe = Date.now() + 10000;
+          const signal = AbortSignal.timeout(5000);
+          readiness = Promise.all([
+            repository.checkReady?.(signal, Boolean(config.googleWebClientId)),
+            storageService.headObject('eventsync-ready.txt', signal),
+          ]).then(([, marker]) => storageService.mode === 'local' || marker.exists).catch(() => false);
+        }
+        const ready = await readiness;
+        return sendJson(res, ready ? 200 : 503, { status: ready ? 'ready' : 'unavailable' });
+      }
+
       if (method === 'GET' && pathname === '/health') {
         return sendJson(res, 200, {
           status: 'ok',
@@ -204,20 +211,28 @@ export function createApp({ config, repo, storage, auth, nowFn = () => new Date(
         });
       }
 
-      // 1. Host Authentication
-      if (method === 'POST' && pathname === '/auth/host') {
-        const { email, displayName } = await readJsonBody(req);
-        if (!email || !String(email).includes('@')) {
-          return sendError(res, 400, 'INVALID_EMAIL', 'A valid email is required.');
+      if (method === 'POST' && pathname === '/auth/host/logout') {
+        await hostAuth.revoke(authService.extractBearer(req.headers.authorization), repository);
+        return sendJson(res, 200, { signedOut: true });
+      }
+      if (method === 'POST' && pathname === '/auth/host/refresh') {
+        res.setHeader('Cache-Control', 'no-store');
+        const token = authService.extractBearer(req.headers.authorization);
+        return sendJson(res, 200, await hostAuth.renew(token, repository));
+      }
+      if (method === 'POST' && pathname === '/auth/host/google') {
+        const identity = await hostAuth.exchange(await readJsonBody(req, 16384));
+        const host = await repository.upsertHost(identity);
+        if (host.id !== identity.id) {
+          return sendError(res, 409, 'HOST_LINK_REQUIRED', 'Existing host account requires ownership review.');
         }
-        const host = await repository.upsertHost({ email, displayName });
-        const token = authService.signHostToken(host);
-        return sendJson(res, 200, { host, token });
+        res.setHeader('Cache-Control', 'no-store');
+        return sendJson(res, 200, await hostAuth.issue(host, repository));
       }
 
       // 2. POST /events — Host creates event with explicit allowGuestViewMainGallery
       if (method === 'POST' && pathname === '/events') {
-        const claims = requireAuth(req, 'host');
+        const claims = await requireAuth(req, 'host');
         const body = await readJsonBody(req);
         const title = String(body.title || '').trim();
         if (title.length < 2 || title.length > 120) {
@@ -360,7 +375,7 @@ export function createApp({ config, repo, storage, auth, nowFn = () => new Date(
 
       // 4. GET /me — Guest session, album stats, and live event lifecycle & visibility state
       if (method === 'GET' && pathname === '/me') {
-        const claims = requireAuth(req, 'guest');
+        const claims = await requireAuth(req, 'guest');
         let { member, event, album } = await requireActiveMember(claims);
         event = await syncScheduledEndIfNeeded(event);
         const enrichedEvent = enrichEventLifecycle(event, now, config);
@@ -388,7 +403,7 @@ export function createApp({ config, repo, storage, auth, nowFn = () => new Date(
 
       // 5. POST /me/heartbeat — Guest reports pending queue count & gets latest phase/visibility
       if (method === 'POST' && pathname === '/me/heartbeat') {
-        const claims = requireAuth(req, 'guest');
+        const claims = await requireAuth(req, 'guest');
         let { member, event } = await requireActiveMember(claims);
         event = await syncScheduledEndIfNeeded(event);
         const body = await readJsonBody(req);
@@ -408,7 +423,7 @@ export function createApp({ config, repo, storage, auth, nowFn = () => new Date(
 
       // 6. GET /me/album — Guest's own album (always accessible while active, regardless of gallery flag)
       if (method === 'GET' && pathname === '/me/album') {
-        const claims = requireAuth(req, 'guest');
+        const claims = await requireAuth(req, 'guest');
         const { event, album } = await requireActiveMember(claims);
         const media = album ? await repository.listAlbumMedia(event.id, album.id, { approvedOnly: false }) : [];
         return sendJson(res, 200, {
@@ -422,7 +437,7 @@ export function createApp({ config, repo, storage, auth, nowFn = () => new Date(
       const leaveMatch = pathname.match(/^\/events\/([A-Za-z0-9_-]+)\/leave$/);
       if (method === 'POST' && leaveMatch) {
         const eventId = leaveMatch[1];
-        const claims = requireAuth(req, 'guest');
+        const claims = await requireAuth(req, 'guest');
         if (claims.eventId !== eventId) {
           return sendError(res, 403, 'MEMBERSHIP_REVOKED', 'Token does not belong to this event.');
         }
@@ -474,12 +489,12 @@ export function createApp({ config, repo, storage, auth, nowFn = () => new Date(
           eventId,
           memberId: member.id,
           uploadRetention,
+          sessionVersion: claims.sv,
           now,
         });
-        for (const key of result.withdrawnStorageKeys || []) {
-          await storageService.deleteObject(key).catch(() => {});
-        }
+        const cleanupFailedCount = await removeCopies(result.withdrawnStorageKeys);
         return sendJson(res, 200, {
+          cleanupFailedCount,
           memberStatus: 'left',
           alreadyLeft: result.alreadyLeft,
           cancelledAssetCount: result.cancelledAssetCount,
@@ -490,7 +505,7 @@ export function createApp({ config, repo, storage, auth, nowFn = () => new Date(
 
       // 8. POST /media/presign — Validates active member, mute, lifecycle phase, quota, dedupe & album isolation
       if (method === 'POST' && pathname === '/media/presign') {
-        const claims = requireAuth(req, 'guest');
+        const claims = await requireAuth(req, 'guest');
         let { member, event, album } = await requireActiveMember(claims);
         if (member.uploads_muted) {
           return sendError(res, 403, 'MEMBER_UPLOAD_MUTED', 'Uploads are currently paused by the event host.');
@@ -561,7 +576,7 @@ export function createApp({ config, repo, storage, auth, nowFn = () => new Date(
             mime_type: String(mimeType).toLowerCase(),
             size_bytes: Number(sizeBytes),
             sha256_hash: sha256Hash,
-            captured_at: new Date(Date.parse(body.capturedAt || body.captured_at || now.toISOString())).toISOString(),
+            captured_at: new Date(Date.parse(body.capturedAt || body.captured_at)).toISOString(),
             presigned_at: now.toISOString(),
           });
         }
@@ -583,7 +598,7 @@ export function createApp({ config, repo, storage, auth, nowFn = () => new Date(
 
       // 9. POST /media/confirm — Marks upload complete, enforces confirm window & R2 HEAD check
       if (method === 'POST' && pathname === '/media/confirm') {
-        const claims = requireAuth(req, 'guest');
+        const claims = await requireAuth(req, 'guest');
         let { member, event } = await requireActiveMember(claims);
         event = await syncScheduledEndIfNeeded(event);
         const body = await readJsonBody(req);
@@ -598,6 +613,9 @@ export function createApp({ config, repo, storage, auth, nowFn = () => new Date(
         }
         if (asset.member_id !== member.id) {
           return sendError(res, 403, 'FORBIDDEN', 'You can only confirm your own uploads.');
+        }
+        if (['deleted', 'withdrawn'].includes(asset.moderation_status) || ['cancelled', 'deleted'].includes(asset.upload_status)) {
+          return sendError(res, 409, 'INVALID_STATE_TRANSITION', 'This upload is no longer active.');
         }
         if (asset.upload_status === 'completed') {
           return sendJson(res, 200, {
@@ -618,14 +636,16 @@ export function createApp({ config, repo, storage, auth, nowFn = () => new Date(
           return sendError(res, confirmCheck.statusCode, confirmCheck.code, confirmCheck.message);
         }
 
-        // Verify uploaded object exists in R2 (or local storage when present)
-        if (storageService.mode === 'r2') {
-          const head = await storageService.headObject(asset.storage_key);
-          if (!head.exists || (asset.size_bytes > 0 && head.sizeBytes !== Number(asset.size_bytes))) {
-            return sendError(res, 409, 'OBJECT_MISSING', 'Uploaded file was not found in object storage. Retry PUT.');
-          }
+        const head = await storageService.headObject(asset.storage_key);
+        if (!head.exists || head.sizeBytes !== Number(asset.size_bytes)) {
+          return sendError(res, 409, 'OBJECT_MISSING', 'The original is missing or incomplete. Retry the upload.');
         }
 
+        // A host may mute or revoke membership while the original is in transit.
+        const latest = await requireActiveMember(claims);
+        if (latest.member.uploads_muted) {
+          return sendError(res, 403, 'MEMBER_UPLOAD_MUTED', 'Uploads are currently paused by the event host.');
+        }
         const confirmed = await repository.confirmMediaAsset(mediaId, {
           width: body.width,
           height: body.height,
@@ -782,10 +802,9 @@ export function createApp({ config, repo, storage, auth, nowFn = () => new Date(
         if (!result) {
           return sendError(res, 404, 'MEMBER_NOT_FOUND', 'Member not found in this event.');
         }
-        for (const key of result.deletedStorageKeys || []) {
-          await storageService.deleteObject(key).catch(() => {});
-        }
+        const cleanupFailedCount = await removeCopies(result.deletedStorageKeys);
         return sendJson(res, 200, {
+          cleanupFailedCount,
           member: {
             id: result.member.id,
             display_name: result.member.display_name,
@@ -802,7 +821,7 @@ export function createApp({ config, repo, storage, auth, nowFn = () => new Date(
       const albumsMatch = pathname.match(/^\/events\/([A-Za-z0-9_-]+)\/albums$/);
       if (method === 'GET' && albumsMatch) {
         const eventId = albumsMatch[1];
-        const claims = requireAuth(req);
+        const claims = await requireAuth(req);
         let event;
         let isHost = false;
         let viewerMemberId = null;
@@ -848,7 +867,7 @@ export function createApp({ config, repo, storage, auth, nowFn = () => new Date(
       const albumMediaMatch = pathname.match(/^\/events\/([A-Za-z0-9_-]+)\/albums\/([A-Za-z0-9_-]+)\/media$/);
       if (method === 'GET' && albumMediaMatch) {
         const [, eventId, albumId] = albumMediaMatch;
-        const claims = requireAuth(req);
+        const claims = await requireAuth(req);
         let event;
         let isHost = false;
 
@@ -889,7 +908,7 @@ export function createApp({ config, repo, storage, auth, nowFn = () => new Date(
       const highlightsMatch = pathname.match(/^\/events\/([A-Za-z0-9_-]+)\/highlights$/);
       if (method === 'GET' && highlightsMatch) {
         const eventId = highlightsMatch[1];
-        const claims = requireAuth(req);
+        const claims = await requireAuth(req);
         let event;
         let isHost = false;
 
@@ -972,8 +991,8 @@ export function createApp({ config, repo, storage, auth, nowFn = () => new Date(
         }
         const deleted = await repository.deleteMediaAsset(event.id, mediaId);
         if (!deleted) return sendError(res, 404, 'MEDIA_NOT_FOUND', 'Media asset not found.');
-        await storageService.deleteObject(deleted.storage_key);
-        return sendJson(res, 200, { deleted: true, mediaId: deleted.id });
+        const cleanupFailedCount = await removeCopies([deleted.storage_key]);
+        return sendJson(res, 200, { deleted: true, mediaId: deleted.id, cleanupFailedCount });
       }
 
       // 15. POST /events/:id/export — Per-album foldered ZIP export (scope: all | highlights | album)
@@ -996,47 +1015,12 @@ export function createApp({ config, repo, storage, auth, nowFn = () => new Date(
           return sendError(res, 400, 'NO_MEDIA_TO_EXPORT', 'No approved media available to export.');
         }
 
-        await repository.updateEventSettings(event.id, { last_exported_at: now.toISOString() });
-
-        if (storageService.mode === 'local') {
-          const entries = [];
-          for (const asset of assets) {
-            const buf = await storageService.getLocalObject(asset.storage_key);
-            if (buf) {
-              const folder = sanitizeFilename(asset.album_label || asset.contributor_name || 'Guest');
-              const albumSuffix = String(asset.guest_album_id || 'album').slice(0, 6);
-              entries.push({
-                name: `${folder}_${albumSuffix}/${asset.id.slice(0, 8)}_${sanitizeFilename(asset.original_filename)}`,
-                data: buf,
-              });
-            }
-          }
-          const zipBuffer = buildZipBuffer(entries);
-          const exportKey = storageService.buildExportKey(event.id);
-          await storageService.putLocalObject(exportKey, zipBuffer);
-          const downloadUrl = storageService.presignDownload(exportKey, 3600);
-
-          return sendJson(res, 200, {
-            status: 'ready',
-            scope,
-            fileCount: entries.length,
-            zipSizeBytes: zipBuffer.length,
-            exportKey,
-            downloadUrl,
-          });
-        }
-
-        return sendJson(res, 202, {
-          status: 'manifest_ready',
-          scope,
-          fileCount: assets.length,
-          files: assets.map((a) => ({
-            id: a.id,
-            album: a.album_label || a.contributor_name || 'Guest',
-            filename: a.original_filename,
-            sizeBytes: a.size_bytes,
-            downloadUrl: storageService.presignDownload(a.storage_key, 3600),
-          })),
+        const exportKey = storageService.buildExportKey(event.id, crypto.randomUUID());
+        const zipSizeBytes = await exportOriginals(storageService, assets, exportKey);
+        const downloadUrl = storageService.presignDownload(exportKey, 3600);
+        await repository.updateEventSettings(event.id, { last_exported_at: nowFn().toISOString() });
+        return sendJson(res, 200, {
+          status: 'ready', scope, fileCount: assets.length, zipSizeBytes, exportKey, downloadUrl,
         });
       }
 
@@ -1049,9 +1033,8 @@ export function createApp({ config, repo, storage, auth, nowFn = () => new Date(
         if (!storageService.verifyLocalSignature('PUT', objectKey, exp, sig)) {
           return sendError(res, 403, 'INVALID_SIGNATURE', 'Invalid or expired presigned upload URL.');
         }
-        const buffer = await readRawBody(req);
-        await storageService.putLocalObject(objectKey, buffer);
-        return sendJson(res, 200, { uploaded: true, objectKey, sizeBytes: buffer.length });
+        const sizeBytes = await storageService.writeLocalStream(objectKey, req, 550 * 1024 * 1024);
+        return sendJson(res, 200, { uploaded: true, objectKey, sizeBytes });
       }
 
       const localGetMatch = pathname.match(/^\/storage\/object\/(.+)$/);
@@ -1062,23 +1045,25 @@ export function createApp({ config, repo, storage, auth, nowFn = () => new Date(
         if (!storageService.verifyLocalSignature('GET', objectKey, exp, sig)) {
           return sendError(res, 403, 'INVALID_SIGNATURE', 'Invalid or expired download URL.');
         }
-        const buffer = await storageService.getLocalObject(objectKey);
-        if (!buffer) {
+        const meta = await storageService.headObject(objectKey);
+        if (!meta.exists) {
           return sendError(res, 404, 'OBJECT_NOT_FOUND', 'Object not found.');
         }
         const isZip = objectKey.endsWith('.zip');
         res.writeHead(200, {
           'Content-Type': isZip ? 'application/zip' : 'application/octet-stream',
-          'Content-Length': buffer.length,
+          'Content-Length': meta.sizeBytes,
           'Access-Control-Allow-Origin': '*',
         });
-        res.end(buffer);
+        await pipeline(await storageService.openOriginal(objectKey), res);
         return;
       }
 
       return sendError(res, 404, 'NOT_FOUND', `Route not found: ${method} ${pathname}`);
     } catch (err) {
+      if (res.headersSent) return res.destroy();
       const status = err.statusCode || 500;
+      if (status >= 500) return sendError(res, status, status === 503 ? 'DATABASE_UNAVAILABLE' : 'INTERNAL_ERROR', 'Service unavailable. Try again later.');
       const code = err.code || (status === 500 ? 'INTERNAL_ERROR' : 'REQUEST_ERROR');
       return sendError(res, status, code, err.message || 'Internal Server Error');
     }
