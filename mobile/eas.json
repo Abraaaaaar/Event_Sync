@@ -23,6 +23,18 @@
         "EXPO_PUBLIC_API_URL": "https://eventsync-i691.onrender.com"
       }
     },
+    "staging": {
+      "distribution": "internal",
+      "environment": "preview",
+      "developmentClient": false,
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://eventsync-staging.onrender.com",
+        "EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID": "715218719034-0pglto4jfdqmfgki7fkgn5ebrc5cn7bn.apps.googleusercontent.com"
+      }
+    },
     "production": {
       "android": {
         "buildType": "app-bundle"

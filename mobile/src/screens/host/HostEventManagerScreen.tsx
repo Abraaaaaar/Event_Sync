@@ -423,6 +423,7 @@ export function HostEventManagerScreen({
 
           {gallerySub === 'albums' ? (
             <FlatList
+              key="albums"
               data={albums}
               keyExtractor={(a) => a.id}
               contentContainerStyle={{ padding: 14 }}
@@ -443,6 +444,7 @@ export function HostEventManagerScreen({
             />
           ) : (
             <FlatList
+              key="highlights"
               data={highlights}
               keyExtractor={(m) => m.id}
               numColumns={2}

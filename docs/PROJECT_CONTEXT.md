@@ -105,6 +105,32 @@ Used a synthetic host and two sessions with the local auth service and live Post
 
 The backend role could remove sessions but received HTTP 403 deleting the synthetic host. Kept grants unchanged. Verified no dependent events or sessions, removed only that host via SQL Editor and confirmed zero matching host and session rows. No existing records were migrated. No deployment or native build occurred.
 
+## B6.5.4 staging Android profile, 2026-12-25
+
+Local changes on work/phase-b6-4 at 626af19 add the staging build profile in mobile/eas.json. It uses internal distribution, Android APK, no development client and the EAS preview environment. Select the **staging** build profile. The separate **preview** build profile and both other existing profiles still target the pilot.
+
+The staging profile supplies https://eventsync-staging.onrender.com and the verified public Google Web client ID directly. The user reported updating Google branding to EventSync. The staging API previously returned HTTP 200 for /health (Supabase and R2) and /ready. Confirm the live revision before testing.
+
+The app retains com.eventsync.app for Google registration. A matching signature can update the pilot in place and reuse its guest queue, sessions and shortcuts. Preserve pilot data and use isolated Android user profiles or clean test devices with disposable media. Avoid clearing pilot data. Verify the actual APK signer matches the registered Android preview fingerprint. No cloud build, installation or device test occurred in this step.
+
+## B6.5.5 Android staging build, 2026-12-25
+
+[EAS build c7628262-76de-4ecd-a07a-be64388d949f](https://expo.dev/accounts/abrar_labib/projects/eventsync/builds/c7628262-76de-4ecd-a07a-be64388d949f) finished for Android 1.0.0 with the staging profile and existing remote signing key. Source was 626af19 plus local B6.5.4 changes. Both public profile variables loaded. The APK link returned HTTP 206 for a range request. No push, deployment, data migration or phone test. Use isolated Android profiles to protect pilot state.
+
+## B6.5.6 first device report, 2026-12-25
+
+The owner installed the staging APK on both phones. Google sign-in, session restoration, event creation, QR guest entry and consent passed. Upload caught up on reopening. A burst changed the Test 01 baseline to 20 photos and 2 videos. Deduplication and R2 checks passed. Supabase showed 22 matching rows among 28 across two events. Verify status counts within the event before attributing deleted or cancelled rows. Gallery reloads blocked browsing past about 14 items, both videos lacked playback and the owner could not locate export. See the tracker for retests. Tests 15 onward remain unreported.
+
+### B6.5.6 follow-up, 2026-12-25
+
+The owner subsequently exported a video and played it smoothly. Exact byte equality remains unverified. The owner reported 23 photos after another capture. Reconcile separately with the earlier 22-item count including two videos. The event expired during Test 15, so the absent sync-on control prevents a pause verdict. Retest in a fresh event.
+
+### B6.5.6 second device report and local UI changes
+
+Owner reported 15–18, 20–22, 24–29 and 31–36 passed on the staging APK. This resolves the expired-event pause retest. Test 19 uploaded on reopen. Test 23 exposed a host Highlights crash and missing guest preview. Test 30 required another Google sign-in after host connectivity loss. Overnight testing remains open.
+
+Local changes group saved host and guest shortcuts in a collapsed Event archive when ended, archived or past their effective end. This changes display only. Guest membership and grace uploads continue under existing rules. The home account initial opens an email and sign-out dialog. Albums and Highlights now mount separate lists to avoid switching column counts in place. Guests can tap approved shared photo highlights for a larger view. These changes are absent from the installed APK and require device validation.
+
 ## Developer setup reported by the creator
 
 Windows 11 with Git Bash. The folder is E:\Project\Event Sync\eventsync. In Git Bash use `cd "/e/Project/Event Sync/eventsync"`. The original guide reports Node 26.15.1 under C:\nodejs and npm 11.21.3. Check installed versions. The Cloud tests used Node 24.22.3.

@@ -88,6 +88,7 @@ export function GuestEventHomeScreen({
   const [scanError, setScanError] = useState<string | null>(null);
 
   const [albums, setAlbums] = useState<GuestAlbumSummary[]>([]);
+  const [previewId, setPreviewId] = useState<string | null>(null);
   const [highlights, setHighlights] = useState<MediaAsset[]>([]);
   const [viewingAlbum, setViewingAlbum] = useState<{ id: string; title: string } | null>(null);
 
@@ -112,6 +113,14 @@ export function GuestEventHomeScreen({
   const isClosed = phase === 'closed' || phase === 'archived';
   const isFlush = phase === 'flush';
   const isMuted = Boolean(session.member?.uploads_muted);
+  const preview = allowMainGallery && gallerySub === 'event_gallery' && tab === 'gallery'
+    ? highlights.find(item => item.id === previewId && item.event_id === eventId &&
+        item.moderation_status === 'approved' && item.mime_type.startsWith('image/'))
+    : undefined;
+  const previewUrl = preview?.downloadUrl || preview?.thumbnailUrl;
+  useEffect(() => {
+    if (!previewUrl) setPreviewId(null);
+  }, [previewUrl]);
   const canWithdraw = Boolean(session.event.allow_guest_withdraw_on_leave) && (phase === 'open' || phase === 'flush');
 
   const pendingCount = queue.filter((q) => ['queued', 'uploading', 'waiting_wifi'].includes(q.status)).length;
@@ -433,7 +442,10 @@ export function GuestEventHomeScreen({
                       data={highlights}
                       keyExtractor={(m) => m.id}
                       renderItem={({ item }) => (
-                        <View style={styles.hiCard}>
+                        <TouchableOpacity style={styles.hiCard}
+                          accessibilityLabel={item.original_filename}
+                          disabled={!item.mime_type.startsWith('image/')}
+                          onPress={() => setPreviewId(item.id)}>
                           {item.thumbnailUrl ? (
                             <Image source={{ uri: item.thumbnailUrl }} style={styles.hiImg} />
                           ) : (
@@ -442,7 +454,7 @@ export function GuestEventHomeScreen({
                           <Text style={styles.hiAuthor} numberOfLines={1}>
                             {item.contributor_name || 'Guest'}
                           </Text>
-                        </View>
+                        </TouchableOpacity>
                       )}
                     />
                     <Text style={[styles.sectionLabel, { marginTop: 14 }]}>Guest Albums</Text>
@@ -552,6 +564,21 @@ export function GuestEventHomeScreen({
             </Text>
           </TouchableOpacity>
         </ScrollView>
+      )}
+
+      {previewUrl && (
+        <Modal visible animationType="fade" onRequestClose={() => setPreviewId(null)}>
+          <View style={{ flex: 1, backgroundColor: '#0F172A', paddingVertical: 36 }}>
+            <TouchableOpacity onPress={() => setPreviewId(null)} accessibilityRole="button">
+              <Text style={{ padding: 18, color: 'white', textAlign: 'right' }}>Close</Text>
+            </TouchableOpacity>
+            <Image source={{ uri: previewUrl }} resizeMode="contain" style={{ flex: 1 }}
+              onError={() => {
+                setPreviewId(null);
+                Alert.alert('Preview unavailable', 'Refresh the gallery and try again.');
+              }} />
+          </View>
+        </Modal>
       )}
 
       {/* Leave Event Confirmation Modal */}

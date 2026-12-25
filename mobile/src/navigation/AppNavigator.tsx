@@ -15,6 +15,7 @@ import {
 import * as Network from 'expo-network';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { eventSyncApi, watchHostExpiry } from '../services/api';
+import { isClosedEvent } from '../services/eventArchive';
 import { hostBookmark, canManage } from '../services/hostSession';
 import { HostCreateEventScreen, HostSignIn } from '../screens/host/HostCreateEventScreen';
 import { HostEventManagerScreen } from '../screens/host/HostEventManagerScreen';
@@ -208,6 +209,40 @@ export function AppNavigator() {
     setRoute('host_manager');
   }
 
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (route !== 'role_select') return;
+    const update = () => setNow(Date.now());
+    update();
+    const timer = setInterval(update, 30000);
+    const listener = AppState.addEventListener('change', update);
+    return () => { clearInterval(timer); listener.remove(); };
+  }, [route]);
+
+  const savedHosts = hostSession && hostEvent
+    ? [{ hostSession, hostEvent, qrPayload, webFallbackUrl }, ...otherHosts]
+    : otherHosts;
+  function shortcuts(closed: boolean) {
+    const cards = savedHosts.filter(h => isClosedEvent(h.hostEvent, now) === closed).map(h => (
+      <TouchableOpacity key={h.hostEvent.id} style={closed ? styles.closedCard : styles.resumeBtn}
+        onPress={() => openHost(h)}>
+        <Text style={styles.btnTitle}>{h.hostEvent.title}</Text>
+        <Text style={styles.btnSub}>Host • {closed ? (h.hostEvent.status === 'archived' ? 'Archived' : 'Ended') : h.hostEvent.invite_code} • Manage event</Text>
+      </TouchableOpacity>
+    ));
+    if (guestSession && isClosedEvent(guestSession.event, now) === closed) {
+      cards.push(
+        <TouchableOpacity key="guest" style={closed ? styles.closedCard : styles.guestResumeBtn}
+          onPress={() => setRoute(pendingConsent ? 'guest_consent' : 'guest_home')}>
+          <Text style={styles.btnTitle}>{guestSession.event.title}</Text>
+          <Text style={styles.btnSub}>Guest • {guestSession.participant.display_name} • Open event</Text>
+        </TouchableOpacity>
+      );
+    }
+    return cards;
+  }
+
   function renderHeader() {
     if (route === 'role_select') return null;
     const headerTitle =
@@ -235,63 +270,46 @@ export function AppNavigator() {
     );
   }
 
+  const closedCards = shortcuts(true);
   return (
     <SafeAreaView style={styles.safe}>
       {renderHeader()}
 
       {route === 'role_select' && (
         <ScrollView contentContainerStyle={[styles.home, { flex: undefined, flexGrow: 1 }]}>
-          <Text style={styles.logo}>EventSync</Text>
-          <Text style={styles.tagline}>
-            Full-resolution event photos & videos synced automatically from your device camera into isolated guest albums.
-          </Text>
-
-          {activeHost && <TouchableOpacity style={styles.resumeBtn} onPress={signOut}>
-            <Text style={styles.btnTitle}>Sign out of {activeHost.host.email}</Text>
-          </TouchableOpacity>}
-          {hostSession && hostEvent && (
-            <TouchableOpacity
-              style={styles.resumeBtn}
-              onPress={() => {
-                setManagerInitialTab('gallery');
-                setRoute('host_manager');
-              }}
-            >
-              <Text style={styles.btnTitle}>Open Event Manager ({hostEvent.invite_code})</Text>
-              <Text style={styles.btnSub}>
-                &quot;{hostEvent.title}&quot; • Host • Gallery, Members, Invite & Settings
-              </Text>
-            </TouchableOpacity>
-          )}
-
-          {otherHosts.map(h => (
-            <TouchableOpacity key={h.hostEvent.id} style={styles.resumeBtn} onPress={() => openHost(h)}>
-              <Text style={styles.btnTitle}>Manage {h.hostEvent.title} ({h.hostEvent.invite_code})</Text>
-            </TouchableOpacity>
-          ))}
-          {guestSession && (
-            <TouchableOpacity
-              style={styles.guestResumeBtn}
-              onPress={() => setRoute(pendingConsent ? 'guest_consent' : 'guest_home')}
-            >
-              <Text style={styles.btnTitle}>
-                Open Event Manager ({guestSession.event.invite_code})
-              </Text>
-              <Text style={styles.btnSub}>
-                Guest: {guestSession.participant.display_name} • Gallery, Queue, Invite & Settings
-              </Text>
-            </TouchableOpacity>
-          )}
-
+          <View style={styles.heading}>
+            <Text style={styles.logo}>EventSync</Text>
+            {activeHost && (
+              <TouchableOpacity accessibilityRole="button" accessibilityLabel="Host account"
+                style={styles.avatar} onPress={() => Alert.alert('Host account', activeHost.host.email, [
+                  { text: 'Close', style: 'cancel' },
+                  { text: 'Sign out', style: 'destructive', onPress: signOut },
+                ])}>
+                <Text style={styles.initial}>{activeHost.host.email.charAt(0).toUpperCase()}</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+          <Text style={styles.tagline}>Collect original photos and videos from your guests.</Text>
+          {shortcuts(false)}
           <TouchableOpacity style={styles.hostBtn} onPress={() => setRoute('host_create')}>
             <Text style={styles.btnTitle}>I&apos;m a Host</Text>
             <Text style={styles.btnSub}>Create an event & manage gallery, members, invites and exports</Text>
           </TouchableOpacity>
 
-          <TouchableOpacity style={styles.guestBtn} onPress={() => guestSession ? Alert.alert('Already joined', 'Leave your current guest event before joining another.') : setRoute('guest_join')}>
+          <TouchableOpacity style={styles.guestBtn} onPress={() => guestSession ? Alert.alert('Already joined', isClosedEvent(guestSession.event, now) ? 'Open your guest event in Event archive and leave it before joining another.' : 'Leave your current guest event before joining another.') : setRoute('guest_join')}>
             <Text style={styles.btnTitle}>I&apos;m a Guest</Text>
             <Text style={styles.btnSub}>Scan QR or enter invite code to auto-sync device camera captures</Text>
           </TouchableOpacity>
+          {closedCards.length > 0 && (
+            <View>
+              <TouchableOpacity style={styles.archiveLink} accessibilityRole="button"
+                accessibilityState={{ expanded: archiveOpen }} onPress={() => setArchiveOpen(open => !open)}>
+                <Text style={styles.backText}>Event archive ({closedCards.length})</Text>
+                <Text style={styles.backText}>{archiveOpen ? 'Hide' : 'Show'}</Text>
+              </TouchableOpacity>
+              {archiveOpen && closedCards}
+            </View>
+          )}
         </ScrollView>
       )}
 
@@ -377,6 +395,11 @@ const styles = StyleSheet.create({
   backBtn: { paddingVertical: 4, paddingRight: 8 },
   backText: { color: '#2563EB', fontWeight: '700', fontSize: 15 },
   brand: { fontWeight: '800', fontSize: 16, color: '#0F172A' },
+  heading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 },
+  avatar: { width: 48, height: 48, borderRadius: 24, backgroundColor: '#DBEAFE', alignItems: 'center', justifyContent: 'center' },
+  initial: { color: '#1E40AF', fontSize: 20, fontWeight: '800' },
+  closedCard: { backgroundColor: '#334155', padding: 16, borderRadius: 16, marginBottom: 10 },
+  archiveLink: { flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 18, marginTop: 18, borderTopWidth: 1, borderColor: '#CBD5E1' },
   home: { flex: 1, padding: 24, justifyContent: 'center' },
   logo: { fontSize: 34, fontWeight: '800', color: '#0F172A', marginBottom: 8 },
   tagline: { fontSize: 15, color: '#475569', lineHeight: 22, marginBottom: 28 },

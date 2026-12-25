@@ -58,6 +58,26 @@ Before release, test real Google sign-in, cold restart, concurrent refresh, offl
 
 Applied 003 once to eventsync-staging only. Live session storage, restart, rotation and revocation passed. Expiry checks used a simulated clock. Both disposable sessions and the synthetic host were removed. Issues 05 and 20 remain open for production recovery and matched Android testing. Google account selection, SecureStore restoration and offline logout still need device verification.
 
+## B6.5.4 staging APK profile
+
+Issue 20 stays open pending a separately authorized native staging build and two-phone validation. Select staging in mobile/eas.json. Check signer, installed build and staging API revision. Isolate pilot app data before testing. Confirm Google host sign-in, cancellation, restart, renewal, logout and switching accounts. Verify registration-free guest joining and disposable uploads reach only staging. Follow [pilot checks](pilot-validation.md) using the staging profile instead of preview.
+
+## B6.5.5 staging build
+
+Issue 20 remains open for installation and physical validation. Android staging build c7628262-76de-4ecd-a07a-be64388d949f finished on 2026-12-25. Verify the signer, staging API, host Google sign-in, session restoration, guest QR join and disposable uploads on both phones.
+
+## B6.5.6 device findings, tests 01–36
+
+- Test 08 passed on reopening only. Background delivery remains unverified. Repeat with the screen locked and record time to catch up.
+- Test 09 blocks gallery browsing. After a burst of 20 photos the host sees repeated loading around item 15, roughly every 30 seconds. Album polling is configured for 12 seconds. Check changing signed URLs and full-original thumbnail fallback. Measure network requests and scroll position through several refreshes. Preserve moderation and access changes.
+- Test 10 uploaded both videos but showed black previews and no playback. The album renders placeholders. Verify exported files independently, then test thumbnails, playback, audio and seeking on both phones.
+- Test 14 partial pass. Owner confirmed smooth playback of an exported video. In-app playback remains broken. Compare extracted file sizes and SHA-256 against originals separately.
+- Test 15 passed on repeat after the first event expired. Tests 16–18, 20–22, 24–29 and 31–36 passed per owner, including ZIP export in 27.
+- Test 19 caught up after reopening, as in 08. Locked-screen background delivery remains unverified.
+- Test 23 partial. Host Gallery → Highlights crashed. Removing via guest album worked. Guest could not preview. Separate list keys and a guest photo viewer are local only. Retest repeated tab switches, direct removal, guest preview, hiding and switching sharing off.
+- Test 30 partial. Host was offline around the 65-minute check and needed Google sign-in. Guest stayed connected. Retest host online for 65+ minutes, then separately offline across expiry and reconnect. Check warm resume and cold start independently.
+- Test 37 overnight persistence pending. Check the new archive and account menu on a future APK, including opening ended events during upload grace and signing out.
+
 ## Verification log
 
 Append one row per check. Keep failures open until retested.
@@ -87,3 +107,5 @@ Append one row per check. Keep failures open until retested.
 | 2026-12-24 | B6.2 Google Sign-In | Offline provider fixtures, no APK | c31302f + local edits | Windows 11 | Backend 35/35 and mobile 36/36 passed, including signed fixture verification, account collision, guest access and cancellation. TypeScript, local Android JS bundle and Git whitespace checks passed. | Local pass |
 | 2026-12-24 | B6.3 renewal | Local disk, PGlite and mocked PostgREST | c31302f + local edits | Windows 11 | 36 backend and 39 mobile tests passed. TypeScript, offline staging SelfTest, Android JS export and Git whitespace checks passed. No hosted SQL or native build. | Local pass |
 | 2026-12-25 | B6.4 staging sessions | Live Supabase, disposable host | Local c31302f + edits | Windows 11 | RLS and access restrictions verified. Separate Node process, concurrent rotation, replay rejection, logout and second session isolation passed. Scoped SQL cleanup after host DELETE returned 403. Final fixture counts 0/0. | Pass |
+| 2026-12-25 | B6.5.6 tests 01–14 | Owner report, staging APK c7628262 | Live revision unconfirmed | Two phones | 01–07, 11 and 13 passed. 08 caught up on reopen. 09–10 gallery issues. 12 reported 22 matching rows of 28 total, status breakdown needs event filter. 14 pending. | Partial |
+| 2026-12-25 | B6.5.4 staging | Local JS export only | 626af19 + local edits | Windows 11 | Lockfile installs, backend 36/36, mobile 40/40, TypeScript, EAS profile parsing and whitespace checks passed. Offline Android JS contained the staging URL and Web client ID, with no pilot URL. | Local pass |
